@@ -2,7 +2,7 @@
 members = ["macros"]
 
 [package]
-name = "tsunagi"
+name = "tsunagi-web"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
@@ -13,6 +13,10 @@ readme = "README.md"
 keywords = ["web", "framework", "http", "openapi", "elysia"]
 categories = ["web-programming::http-server", "web-programming::websocket"]
 exclude = [".github"]
+
+# The name `tsunagi` was taken on crates.io.
+[lib]
+name = "tsunagi"
 
 [dependencies]
 bytes = "1.12.2"

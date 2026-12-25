@@ -81,10 +81,10 @@ And <http://localhost:3000/openapi> has interactive documentation of it.
 
 ## Quick start
 
-tsunagi is young and not on crates.io yet. It needs Rust 1.88 or newer.
+The package is called `tsunagi-web`, in code it is just `tsunagi`. It needs Rust 1.88 or newer.
 
 ```sh
-cargo add tsunagi --git https://github.com/JustKatze/tsunagi
+cargo add tsunagi-web
 cargo add tokio --features full
 ```
 

@@ -3,7 +3,7 @@ name = "tsunagi-macros"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Procedural macros for tsunagi"
+description = "Procedural macros for tsunagi-web"
 repository = "https://github.com/JustKatze/tsunagi"
 license = "MIT"
 

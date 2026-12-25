@@ -1007,7 +1007,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "tsunagi"
+name = "tsunagi-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "regex",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "tsunagi-web"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -1033,16 +1043,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tsunagi-macros",
-]
-
-[[package]]
-name = "tsunagi-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "regex",
- "syn 3.0.10",
 ]
 
 [[package]]
