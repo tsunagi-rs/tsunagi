@@ -1,7 +1,7 @@
 //! Deserializes text pairs (query, path parameters, headers, forms), turning
 //! the text into whatever type the target asks for.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use serde::{
     Deserialize,
@@ -95,7 +95,7 @@ impl<'de> Deserializer<'de> for Pairs<'de> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        visitor.visit_map(Groups { pairs: self.0, next: 0 })
+        visitor.visit_map(Groups::new(self.0))
     }
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         if self.0.is_empty() { visitor.visit_none() } else { visitor.visit_some(self) }
@@ -127,10 +127,26 @@ impl<'de> Deserializer<'de> for Pairs<'de> {
     }
 }
 
-/// Walks the pairs, merging repeated keys into one entry.
+/// The pairs with repeated keys merged, in order of first appearance.
 struct Groups<'a> {
-    pairs: &'a [Pair<'a>],
-    next: usize,
+    groups: std::vec::IntoIter<(&'a str, Vec<&'a str>)>,
+    values: Vec<&'a str>,
+}
+
+impl<'a> Groups<'a> {
+    /// Linear, as clients can send a lot of keys.
+    fn new(pairs: &'a [Pair<'a>]) -> Self {
+        let mut positions = HashMap::new();
+        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        for (key, value) in pairs {
+            let position = *positions.entry(&**key).or_insert_with(|| {
+                groups.push((key, Vec::new()));
+                groups.len() - 1
+            });
+            groups[position].1.push(value);
+        }
+        Self { groups: groups.into_iter(), values: Vec::new() }
+    }
 }
 
 impl<'de> MapAccess<'de> for Groups<'de> {
@@ -140,25 +156,13 @@ impl<'de> MapAccess<'de> for Groups<'de> {
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, Error> {
-        while let Some((key, _)) = self.pairs.get(self.next) {
-            self.next += 1;
-            let seen = self.pairs[..self.next - 1].iter().any(|(k, _)| k == key);
-            if !seen {
-                return seed.deserialize(Text(vec![key])).map(Some);
-            }
-        }
-        Ok(None)
+        let Some((key, values)) = self.groups.next() else { return Ok(None) };
+        self.values = values;
+        seed.deserialize(Text(vec![key])).map(Some)
     }
 
     fn next_value_seed<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<S::Value, Error> {
-        let start = self.next - 1;
-        let key = &self.pairs[start].0;
-        let values = self.pairs[start..]
-            .iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, value)| &**value)
-            .collect();
-        seed.deserialize(Text(values))
+        seed.deserialize(Text(std::mem::take(&mut self.values)))
     }
 }
 
@@ -199,8 +203,18 @@ impl<'de> Deserializer<'de> for Text<'de> {
         deserialize_u32 visit_u32 u32,
         deserialize_u64 visit_u64 u64,
         deserialize_u128 visit_u128 u128,
-        deserialize_f32 visit_f32 f32,
-        deserialize_f64 visit_f64 f64,
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_f64(visitor)
+    }
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let text = self.single()?;
+        match text.parse::<f64>() {
+            // As in JSON, there is no NaN and no infinity.
+            Ok(value) if value.is_finite() => visitor.visit_f64(value),
+            _ => Err(de::Error::invalid_type(Unexpected::Str(text), &visitor)),
+        }
     }
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {

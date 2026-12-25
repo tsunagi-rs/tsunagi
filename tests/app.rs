@@ -359,7 +359,7 @@ async fn named_plugins_run_once() {
     let count = Arc::new(AtomicU64::new(0));
     let counter = || {
         let count = count.clone();
-        Tsunagi::named("counter")
+        Tsunagi::named_with("counter", "")
             .on_before_handle(move || {
                 count.fetch_add(1, Ordering::Relaxed);
             })
@@ -477,6 +477,157 @@ async fn cors() {
     let response = app.handle(from("GET", "https://evil.example")).await;
     assert!(!response.headers().contains_key(allowed));
     assert_eq!(response.headers()["vary"], "origin");
+}
+
+#[tokio::test]
+async fn named_plugins_with_settings() {
+    // Neither variant may drop the stricter check.
+    let plain = |role: &'static str| {
+        Tsunagi::named("role")
+            .on_before_handle(move || (role == "admin").then_some(role))
+            .as_scoped()
+    };
+    let seeded = |role: &'static str| {
+        Tsunagi::named_with("role", role)
+            .on_before_handle(move || (role == "admin").then_some(role))
+            .as_scoped()
+    };
+    for role in [&plain as &dyn Fn(_) -> Tsunagi, &seeded] {
+        let app = Tsunagi::new()
+            .plugin(role("user"))
+            .guard(|app| app.plugin(role("admin")).get("/", || "open"))
+            .build();
+        assert_eq!(get(&app, "/").await, ok("admin"));
+    }
+}
+
+#[tokio::test]
+async fn overlapping_routes() {
+    let app = Tsunagi::new()
+        .get("/users", || "users")
+        .get("/users/:id", |id: Params<String>| id.0)
+        .get("/users/*", || "deep")
+        .get("/*", || "fallback")
+        .all("/any", || "any")
+        .get("/d/:a?/:b?", |p: Params<std::collections::BTreeMap<String, String>>| p.0)
+        .get("/über uns", || "about")
+        .build();
+    assert_eq!(get(&app, "/users/").await, ok("users"));
+    assert_eq!(get(&app, "/users/1").await, ok("1"));
+    assert_eq!(get(&app, "/users/a%2Fb%25").await, ok("a/b%"));
+    assert_eq!(get(&app, "/users/1/x").await, ok("deep"));
+    assert_eq!(get(&app, "/x").await, ok("fallback"));
+    assert_eq!(get(&app, "/any").await, ok("any"));
+    assert_eq!(get(&app, "/d").await, ok("{}"));
+    assert_eq!(get(&app, "/d/1/2").await, ok(r#"{"a":"1","b":"2"}"#));
+    assert_eq!(get(&app, "/%C3%BCber%20uns").await, ok("about"));
+}
+
+#[tokio::test]
+async fn responses_without_content() {
+    let app = Tsunagi::new()
+        .get("/", || status(204, "ignored"))
+        .get("/set", |set: Set| {
+            set.status(204);
+            "ignored"
+        })
+        .build();
+    for (method, path) in [("GET", "/"), ("HEAD", "/"), ("GET", "/set")] {
+        let request = Request::builder().method(method).uri(path).body("").unwrap();
+        let response = app.handle(request).await;
+        assert_eq!(response.status(), 204);
+        assert!(!response.headers().contains_key("content-length"));
+        assert_eq!(response.into_body().text().await.unwrap(), "");
+    }
+}
+
+#[tokio::test]
+async fn schema_matches_serde() {
+    #[model]
+    struct Numbers {
+        #[t(maximum = 9007199254740992)]
+        big: u64,
+        #[t(minimum = -1.5)]
+        float: f32,
+    }
+    #[model]
+    struct Limit {
+        #[t(maximum = 100)]
+        limit: Option<u8>,
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        list: Vec<u8>,
+    }
+    #[model]
+    #[allow(non_camel_case_types)]
+    enum Raw {
+        r#type,
+        Other,
+    }
+    let app = Tsunagi::new()
+        .get("/", |q: Query<Numbers>| q.0)
+        .get("/a/:id", |_: Query<Option<Limit>>, _: Params<u8>| Raw::r#type)
+        .post("/a/:name", |_: Params<String>| ())
+        .plugin(OpenApi::new("<T>", "1"))
+        .build();
+    assert_eq!(get(&app, "/?big=9007199254740992&float=-1.5").await.0, 200);
+    assert_eq!(get(&app, "/?big=9007199254740993&float=1").await.0, 422);
+    assert_eq!(get(&app, "/?big=1&float=NaN").await.0, 422);
+    assert_eq!(get(&app, "/a/1").await, ok(r#""type""#));
+
+    let doc: Value = serde_json::from_str(&get(&app, "/openapi/json").await.1).unwrap();
+    let item = &doc["paths"]["/a/{id}"];
+    assert_eq!(item["post"]["parameters"][0]["name"], "id");
+    let limit = &item["get"]["parameters"][0];
+    assert_eq!((&limit["name"], &limit["schema"]["maximum"]), (&json!("limit"), &json!(100)));
+    assert_eq!(doc["components"]["schemas"]["Raw"]["enum"], json!(["type", "Other"]));
+    assert!(get(&app, "/openapi/").await.1.contains(r#"data-url="json""#));
+
+    let tagged = Tsunagi::new().get("/", |_: Query<Shape>| ());
+    assert!(tagged.try_build().is_err());
+}
+
+#[tokio::test]
+async fn many_keys_are_cheap() {
+    let app = Tsunagi::new().post("/", |_: Body<Value>| ()).build();
+    let body: String = (0..50_000).map(|n| format!("{n}&")).collect();
+    let request = Request::post("/")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(app.handle(request).await.status(), 200);
+    assert!(start.elapsed().as_secs() < 10);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_but_not_forever() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let finished = Arc::new(AtomicU64::new(0));
+    let count = finished.clone();
+    let app = Tsunagi::new()
+        .on_after_response(move || {
+            let count = count.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .get("/", || "x")
+        .build();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let client = async {
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.unwrap();
+        // Another client never finishes its request.
+        stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(b"GET / HT").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    app.serve(listener, client).await.unwrap();
+    assert_eq!(finished.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

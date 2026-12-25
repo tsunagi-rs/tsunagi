@@ -12,5 +12,5 @@ proc-macro = true
 [dependencies]
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
-regex-syntax = "0.8.12"
+regex = "1.13.2"
 syn = { version = "3.0.10", features = ["full"] }

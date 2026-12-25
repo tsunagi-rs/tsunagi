@@ -557,6 +557,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -639,6 +640,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "tsunagi-macros",
@@ -650,7 +652,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "regex-syntax",
+ "regex",
  "syn",
 ]
 

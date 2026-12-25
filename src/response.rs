@@ -46,7 +46,6 @@ impl IntoResponse for StatusCode {
     fn into_response(self) -> Result<Response, Error> {
         let mut response =
             with_type(self.canonical_reason().unwrap_or_default(), "text/plain; charset=utf-8");
-        // These must not carry a body.
         if self.is_informational() || self == Self::NO_CONTENT || self == Self::NOT_MODIFIED {
             response = http::Response::new(ResponseBody::empty());
         }

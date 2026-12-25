@@ -1,6 +1,7 @@
 //! Schemas: validation and JSON Schema from one definition.
 
 use std::{
+    any::TypeId,
     borrow::Cow,
     collections::{BTreeMap, HashMap},
 };
@@ -11,7 +12,7 @@ use serde_json::{Map, Value, json};
 /// A type with a JSON Schema and constraints.
 ///
 /// Usually derived through [`#[model]`](macro@crate::model).
-pub trait Schema {
+pub trait Schema: 'static {
     /// Whether an object may leave the field out.
     const OPTIONAL: bool = false;
 
@@ -59,20 +60,20 @@ impl Path {
 /// Collects named schemas, which end up in `components` of the OpenAPI document.
 #[derive(Debug, Default)]
 pub struct Registry {
-    names: HashMap<&'static str, String>,
+    names: HashMap<TypeId, String>,
     pub(crate) schemas: BTreeMap<String, Value>,
 }
 
 impl Registry {
-    /// Registers the schema of the Rust type `id` on first use and returns a
+    /// Registers the schema of `T` on first use and returns a
     /// reference to it.
-    pub fn component(
+    pub fn component<T: 'static>(
         &mut self,
-        id: &'static str,
         title: &str,
         build: impl FnOnce(&mut Self) -> Value,
     ) -> Value {
-        if let Some(name) = self.names.get(id) {
+        let id = TypeId::of::<T>();
+        if let Some(name) = self.names.get(&id) {
             return reference(name);
         }
         let mut name = title.to_owned();
@@ -89,12 +90,26 @@ impl Registry {
         reference(&name)
     }
 
-    pub(crate) fn resolve<'a>(&'a self, schema: &'a Value) -> &'a Value {
+    /// Follows references and looks through `Option`.
+    pub(crate) fn resolve<'a>(&'a self, mut schema: &'a Value) -> &'a Value {
+        // Bounded, as a type may refer to nothing but itself.
+        for _ in 0..16 {
+            let target = schema["$ref"].as_str().and_then(|r| r.rsplit('/').next());
+            schema = match (target, optional(schema)) {
+                (Some(name), _) => self.schemas.get(name).unwrap_or(&Value::Null),
+                (None, Some(inner)) => inner,
+                (None, None) => break,
+            };
+        }
         schema
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|r| self.schemas.get(r.strip_prefix("#/components/schemas/")?))
-            .unwrap_or(schema)
+    }
+}
+
+/// The schema inside of an `Option`'s.
+pub(crate) fn optional(schema: &Value) -> Option<&Value> {
+    match schema["anyOf"].as_array()?.as_slice() {
+        [inner, null] if null["type"] == "null" => Some(inner),
+        _ => None,
     }
 }
 
@@ -193,7 +208,10 @@ map!(HashMap, BTreeMap);
 /// Each works on a value or an `Option` of it; using one on the wrong kind of
 /// type does not compile.
 pub mod check {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::{
+        cmp::Ordering,
+        net::{Ipv4Addr, Ipv6Addr},
+    };
 
     use super::{Cow, Issue, Path};
     use regex::Regex;
@@ -220,24 +238,62 @@ pub mod check {
         }
     }
 
+    /// A number that keeps the precision of integers.
+    #[derive(Debug, Clone, Copy)]
+    pub enum Num {
+        /// Any integer.
+        Int(i128),
+        /// Any floating point number.
+        Float(f64),
+    }
+
+    impl std::fmt::Display for Num {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Int(v) => v.fmt(f),
+                Self::Float(v) => v.fmt(f),
+            }
+        }
+    }
+
+    impl PartialEq for Num {
+        fn eq(&self, other: &Self) -> bool {
+            self.partial_cmp(other) == Some(Ordering::Equal)
+        }
+    }
+
+    impl PartialOrd for Num {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            let float = |num: &Self| match *num {
+                Self::Int(v) => v as f64,
+                Self::Float(v) => v,
+            };
+            match (self, other) {
+                (Self::Int(a), Self::Int(b)) => a.partial_cmp(b),
+                (a, b) => float(a).partial_cmp(&float(b)),
+            }
+        }
+    }
+
     /// Numbers for range checks.
     #[diagnostic::on_unimplemented(message = "this constraint only works on numbers, not `{Self}`")]
     pub trait Number {
         /// The number, if present.
-        fn number(&self) -> Option<f64>;
+        fn number(&self) -> Option<Num>;
     }
     macro_rules! number {
-        ($($ty:ty),*) => {$(
+        ($kind:ident $as:ty: $($ty:ty),*) => {$(
             impl Number for $ty {
-                fn number(&self) -> Option<f64> {
-                    Some(*self as f64)
+                fn number(&self) -> Option<Num> {
+                    Some(Num::$kind(*self as $as))
                 }
             }
         )*};
     }
-    number!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64);
+    number!(Int i128: u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+    number!(Float f64: f32, f64);
     impl<T: Number> Number for Option<T> {
-        fn number(&self) -> Option<f64> {
+        fn number(&self) -> Option<Num> {
             self.as_ref()?.number()
         }
     }
@@ -290,15 +346,20 @@ pub mod check {
     }
 
     /// Greater than or equal to `min`.
-    pub fn minimum(value: &impl Number, min: f64, path: &Path, issues: &mut Issues) {
-        if value.number().is_some_and(|v| v.is_nan() || v < min) {
+    pub fn minimum(value: &impl Number, min: Num, path: &Path, issues: &mut Issues) {
+        if value.number().is_some_and(|v| {
+            !matches!(v.partial_cmp(&min), Some(Ordering::Greater | Ordering::Equal))
+        }) {
             path.report(issues, format!("must be at least {min}"));
         }
     }
 
     /// Less than or equal to `max`.
-    pub fn maximum(value: &impl Number, max: f64, path: &Path, issues: &mut Issues) {
-        if value.number().is_some_and(|v| v.is_nan() || v > max) {
+    pub fn maximum(value: &impl Number, max: Num, path: &Path, issues: &mut Issues) {
+        if value
+            .number()
+            .is_some_and(|v| !matches!(v.partial_cmp(&max), Some(Ordering::Less | Ordering::Equal)))
+        {
             path.report(issues, format!("must be at most {max}"));
         }
     }
@@ -316,7 +377,7 @@ pub mod check {
         let valid = match format {
             "email" => is_email(text),
             "uuid" => is_uuid(text),
-            "uri" => text.parse::<http::Uri>().is_ok_and(|uri| uri.scheme().is_some()),
+            "uri" => is_uri(text),
             "date" => is_date(text),
             "date-time" => is_date_time(text),
             "ipv4" => text.parse::<Ipv4Addr>().is_ok(),
@@ -326,6 +387,16 @@ pub mod check {
         if !valid {
             path.report(issues, format!("must be a valid {format}"));
         }
+    }
+
+    /// An absolute URI. Only checks the scheme and the character set.
+    fn is_uri(text: &str) -> bool {
+        text.split_once(':').is_some_and(|(scheme, rest)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+                && !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_graphic() && !"\"<>\\^`{|}".contains(c))
+        })
     }
 
     fn is_email(text: &str) -> bool {
@@ -416,7 +487,10 @@ pub mod check {
             assert!(ok("uuid", "123e4567-e89b-12d3-a456-426614174000"));
             assert!(!ok("uuid", "123e4567e89b12d3a456426614174000"));
             assert!(ok("uri", "https://example.com/a?b"));
-            assert!(!ok("uri", "/a"));
+            assert!(ok("uri", "mailto:a@b.c"));
+            for bad in ["/a", "https://a b", "1a:b", "a:"] {
+                assert!(!ok("uri", bad), "{bad}");
+            }
             assert!(ok("date", "2024-02-29"));
             assert!(!ok("date", "2023-02-29"));
             assert!(!ok("date", "2023-13-01"));

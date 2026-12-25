@@ -240,11 +240,18 @@ pub(crate) struct Erased<T> {
     call: Arc<Call<T>>,
     pub(crate) prepare: fn(&mut Context) -> Result<(), Error>,
     pub(crate) describe: fn(&mut Operation),
+    /// Whether the function carries values, which may differ between instances.
+    pub(crate) captures: bool,
 }
 
 impl<T> Clone for Erased<T> {
     fn clone(&self) -> Self {
-        Self { call: self.call.clone(), prepare: self.prepare, describe: self.describe }
+        Self {
+            call: self.call.clone(),
+            prepare: self.prepare,
+            describe: self.describe,
+            captures: self.captures,
+        }
     }
 }
 
@@ -254,6 +261,7 @@ impl<T: 'static> Erased<T> {
             call: Arc::new(move |ctx| handler.call(ctx)),
             prepare: H::prepare,
             describe: H::describe,
+            captures: size_of::<H>() > 0,
         }
     }
 

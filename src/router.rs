@@ -7,11 +7,15 @@ use crate::{Error, context::decode_param};
 /// Finds routes by method and path.
 ///
 /// Every method has its own tree, so that `GET /a/:id` still matches `/a/new`
-/// when only `POST /a/new` exists.
+/// when only `POST /a/new` exists. Wildcards are kept apart and tried last, as
+/// they may overlap with anything.
 pub(crate) struct Router<T> {
-    methods: HashMap<Method, matchit::Router<Entry<T>>>,
-    any: matchit::Router<Entry<T>>,
+    exact: Trees<T>,
+    wildcard: Trees<T>,
 }
+
+/// `None` is the tree for any method.
+type Trees<T> = HashMap<Option<Method>, matchit::Router<Entry<T>>>;
 
 struct Entry<T> {
     names: Vec<Arc<str>>,
@@ -25,7 +29,7 @@ pub(crate) struct Match<T> {
 
 impl<T> Router<T> {
     pub(crate) fn new() -> Self {
-        Self { methods: HashMap::new(), any: matchit::Router::new() }
+        Self { exact: HashMap::new(), wildcard: HashMap::new() }
     }
 
     /// `method: None` matches every method.
@@ -35,28 +39,28 @@ impl<T> Router<T> {
         path: &Pattern,
         value: Arc<T>,
     ) -> Result<(), String> {
-        let tree = match method {
-            Some(method) => self.methods.entry(method).or_default(),
-            None => &mut self.any,
-        };
+        let is_wildcard = matches!(path.0.last(), Some(Segment::Wildcard(_)));
+        let trees = if is_wildcard { &mut self.wildcard } else { &mut self.exact };
+        let tree = trees.entry(method).or_default();
         let names = path.names().map(Into::into).collect();
         tree.insert(path.to_matchit(), Entry { names, value }).map_err(|err| err.to_string())
     }
 
     pub(crate) fn find(&self, method: &Method, path: &str) -> Result<Match<T>, Error> {
+        let canonical = canonical(path);
+        let path = canonical.as_deref().unwrap_or(path);
         // A trailing slash is optional.
         let trimmed = match path.trim_end_matches('/') {
             "" => "/",
             trimmed => trimmed,
         };
-        let get = (method == Method::HEAD).then_some(&Method::GET);
-        let trees = [Some(method), get]
-            .into_iter()
-            .flatten()
-            .filter_map(|method| self.methods.get(method))
-            .chain([&self.any]);
-        for tree in trees {
-            for path in [path, trimmed] {
+        let get = (method == Method::HEAD).then_some(Some(Method::GET));
+        let methods = [Some(Some(method.clone())), get, Some(None)];
+        // Only a wildcard may care about the slash.
+        for (trees, path) in
+            [(&self.exact, trimmed), (&self.wildcard, path), (&self.wildcard, trimmed)]
+        {
+            for tree in methods.iter().flatten().filter_map(|method| trees.get(method)) {
                 if let Ok(found) = tree.at(path) {
                     let values = found.params.iter().map(|(_, value)| decode_param(value));
                     let names = found.value.names.iter().cloned();
@@ -74,6 +78,33 @@ impl<T> Router<T> {
     }
 }
 
+/// Decodes a path except for `/` and `%`, so that every spelling of a character
+/// matches the same route. `None` if the result is not UTF-8.
+fn canonical(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let hex = |i: usize| char::from(*bytes.get(i)?).to_digit(16);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = if bytes[i] == b'%' { hex(i + 1).zip(hex(i + 2)) } else { None };
+        match escaped {
+            Some((high, low)) => {
+                match (high * 16 + low) as u8 {
+                    b'/' => out.extend(b"%2F"),
+                    b'%' => out.extend(b"%25"),
+                    byte => out.push(byte),
+                }
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// A parsed route path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Pattern(Vec<Segment>);
@@ -87,9 +118,12 @@ enum Segment {
 
 impl Pattern {
     /// Parses `/users/:id`, `/files/*` and `/posts/:page?`. An optional
-    /// parameter yields one pattern without and one with it.
+    /// parameter yields one pattern without and one with it; of several in a row,
+    /// later ones need the earlier ones.
     pub(crate) fn parse(path: &str) -> Result<Vec<Self>, String> {
         let mut out = vec![Self::default()];
+        // How many patterns at the end of `out` include the last optional.
+        let mut complete = 1;
         let segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
         for (i, raw) in segments.iter().enumerate() {
             let segment = if let Some(name) = raw.strip_prefix(':') {
@@ -100,7 +134,7 @@ impl Pattern {
                     return Err(format!("`{raw}` is not a valid parameter"));
                 }
                 if optional {
-                    let mut with = out.clone();
+                    let mut with = out[out.len() - complete..].to_vec();
                     with.iter_mut().for_each(|p| p.0.push(Segment::Param(name.to_owned())));
                     out.extend(with);
                     continue;
@@ -115,6 +149,7 @@ impl Pattern {
                 Segment::Static((*raw).to_owned())
             };
             out.iter_mut().for_each(|p| p.0.push(segment.clone()));
+            complete = out.len();
         }
         for pattern in &out {
             let mut names: Vec<_> = pattern.names().collect();
@@ -144,10 +179,18 @@ impl Pattern {
     /// differently.
     fn to_matchit(&self) -> String {
         self.render(|segment, i| match segment {
-            Segment::Static(text) => text.replace('{', "{{").replace('}', "}}"),
+            Segment::Static(text) => {
+                let text = canonical(text).unwrap_or_else(|| text.clone());
+                text.replace('{', "{{").replace('}', "}}")
+            }
             Segment::Param(_) => format!("{{p{i}}}"),
             Segment::Wildcard(_) => format!("{{*p{i}}}"),
         })
+    }
+
+    /// Equal for patterns that differ only in the names of parameters.
+    pub(crate) fn shape(&self) -> String {
+        self.to_matchit()
     }
 
     pub(crate) fn to_openapi(&self) -> String {

@@ -1,6 +1,7 @@
 use std::{any::TypeId, collections::HashSet, fmt, sync::Arc};
 
 use http::{Method, StatusCode};
+use tokio_util::task::TaskTracker;
 
 use crate::{
     Context, Error, ErrorCode, OpenApi, Operation, RequestBody, Response, ResponseBody,
@@ -35,12 +36,21 @@ enum Scope {
     Global,
 }
 
+/// Identifies a hook or route by its named plugin and position therein.
+type Origin = (Arc<Identity>, usize);
+
+#[derive(PartialEq, Eq)]
+struct Identity {
+    name: String,
+    seed: Option<String>,
+}
+
 #[derive(Clone)]
 struct Hook {
     phase: Phase,
     scope: Scope,
-    /// Identifies hooks of named plugins, so that they run once per request.
-    origin: Option<(Arc<str>, usize)>,
+    /// Lets hooks of named plugins run only once per request.
+    origin: Option<Origin>,
     run: Erased<Outcome>,
 }
 
@@ -72,6 +82,8 @@ struct Definition {
     method: Option<Method>,
     path: String,
     handler: Erased<Response>,
+    /// Lets routes of named plugins be added only once.
+    origin: Option<Origin>,
     hooks: Vec<Hook>,
     detail: Detail,
 }
@@ -113,8 +125,7 @@ impl Plugin for Tsunagi {
 /// [`as_global`](Self::as_global).
 #[must_use]
 pub struct Tsunagi {
-    name: Option<Arc<str>>,
-    plugins: HashSet<Arc<str>>,
+    identity: Option<Arc<Identity>>,
     state: TypeMap,
     hooks: Vec<Hook>,
     routes: Vec<Definition>,
@@ -227,8 +238,7 @@ impl Tsunagi {
     /// An empty app.
     pub fn new() -> Self {
         Self {
-            name: None,
-            plugins: HashSet::new(),
+            identity: None,
             state: TypeMap::default(),
             hooks: Vec::new(),
             routes: Vec::new(),
@@ -237,10 +247,38 @@ impl Tsunagi {
         }
     }
 
-    /// An empty app to be used as a plugin in several places. Its hooks run
-    /// only once per request, and an instance adds its routes only once.
-    pub fn named(name: impl Into<Arc<str>>) -> Self {
-        Self { name: Some(name.into()), ..Self::new() }
+    /// An empty app to be used as a plugin in several places, named to recognize
+    /// it. Its hooks then run only once per request, and its routes are added
+    /// only once per path.
+    ///
+    /// The exception are closures that capture values: as these may differ, they
+    /// are kept every time. Use [`named_with`](Self::named_with) for those.
+    pub fn named(name: impl Into<String>) -> Self {
+        let identity = Identity { name: name.into(), seed: None };
+        Self { identity: Some(Arc::new(identity)), ..Self::new() }
+    }
+
+    /// Like [`named`](Self::named) for a plugin with settings, which `seed` has
+    /// to reflect: with the same name and seed, only the first one counts.
+    ///
+    /// ```
+    /// # use tsunagi::{Tsunagi, status};
+    /// fn require(role: &'static str) -> Tsunagi {
+    ///     Tsunagi::named_with("require", role)
+    ///         .on_before_handle(move || (role != "admin").then(|| status(403, "no")))
+    ///         .as_scoped()
+    /// }
+    /// ```
+    pub fn named_with(name: impl Into<String>, seed: impl fmt::Display) -> Self {
+        let identity = Identity { name: name.into(), seed: Some(seed.to_string()) };
+        Self { identity: Some(Arc::new(identity)), ..Self::new() }
+    }
+
+    /// The origin of something added at `position`.
+    fn origin(&self, captures: bool, position: usize) -> Option<Origin> {
+        let identity = self.identity.as_ref()?;
+        let known = !captures || identity.seed.is_some();
+        known.then(|| (identity.clone(), position))
     }
 
     methods! {
@@ -282,14 +320,29 @@ impl Tsunagi {
         let options = options(RouteOptions::default());
         let mut hooks = self.route_hooks();
         hooks.extend(options.hooks);
-        self.routes.push(Definition {
+        self.push_route(Definition {
             method,
             path: path.to_owned(),
             handler: Erased::new(handler),
+            origin: None,
             hooks,
             detail: options.detail,
         });
         self
+    }
+
+    fn push_route(&mut self, mut route: Definition) {
+        if route.origin.is_none() {
+            route.origin = self.origin(route.handler.captures, self.routes.len());
+        }
+        let known = route.origin.is_some()
+            && self.routes.iter().any(|other| {
+                (&other.origin, &other.method, &other.path)
+                    == (&route.origin, &route.method, &route.path)
+            });
+        if !known {
+            self.routes.push(route);
+        }
     }
 
     /// Request hooks run before routing and therefore belong to the app.
@@ -305,10 +358,8 @@ impl Tsunagi {
     }
 
     fn push(&mut self, mut hook: Hook) {
-        if hook.origin.is_none()
-            && let Some(name) = &self.name
-        {
-            hook.origin = Some((name.clone(), self.hooks.len()));
+        if hook.origin.is_none() {
+            hook.origin = self.origin(hook.run.captures, self.hooks.len());
         }
         extend_hooks(&mut self.hooks, [hook]);
     }
@@ -368,16 +419,13 @@ impl Tsunagi {
     }
 
     fn merge(mut self, prefix: &str, child: Self) -> Self {
-        let first_use = child.name.as_ref().is_none_or(|name| self.plugins.insert(name.clone()));
-        if first_use || !prefix.is_empty() {
-            let inherited = self.route_hooks();
-            for mut route in child.routes {
-                let mut hooks = inherited.clone();
-                extend_hooks(&mut hooks, route.hooks);
-                route.hooks = hooks;
-                route.path = format!("{prefix}/{}", route.path.trim_start_matches('/'));
-                self.routes.push(route);
-            }
+        let inherited = self.route_hooks();
+        for mut route in child.routes {
+            let mut hooks = inherited.clone();
+            extend_hooks(&mut hooks, route.hooks);
+            route.hooks = hooks;
+            route.path = format!("{prefix}/{}", route.path.trim_start_matches('/'));
+            self.push_route(route);
         }
         for mut hook in child.hooks {
             match hook.scope {
@@ -468,6 +516,7 @@ impl Tsunagi {
             state: Arc::new(self.state),
             hooks: Arc::new(Hooks::new(&self.hooks)),
             body_limit: self.body_limit.unwrap_or(DEFAULT_BODY_LIMIT),
+            tasks: TaskTracker::new(),
         })))
     }
 }
@@ -601,6 +650,8 @@ struct Inner {
     /// Those of the outermost instance, for requests without a route.
     hooks: Arc<Hooks>,
     body_limit: usize,
+    /// Running `on_after_response` hooks.
+    tasks: TaskTracker,
 }
 
 /// Runs hooks until one answers.
@@ -646,6 +697,10 @@ impl Route {
 }
 
 impl App {
+    pub(crate) fn tasks(&self) -> &TaskTracker {
+        &self.0.tasks
+    }
+
     /// Answers a request directly, without a server. Useful in tests.
     ///
     /// ```
@@ -690,7 +745,16 @@ async fn respond(app: Arc<Inner>, mut ctx: Context) -> Response {
         log(&err, &ctx);
         response = err.render();
     }
-    if ctx.method() == Method::HEAD {
+    let status = response.status();
+    if status.is_informational()
+        || [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED].contains(&status)
+    {
+        // These end after the headers; HTTP/2 clients reject anything else.
+        *response.body_mut() = ResponseBody::empty();
+        if status != StatusCode::NOT_MODIFIED {
+            response.headers_mut().remove(http::header::CONTENT_LENGTH);
+        }
+    } else if ctx.method() == Method::HEAD {
         response = strip_body(response);
     }
     if hooks.done.is_empty() {
@@ -698,16 +762,20 @@ async fn respond(app: Arc<Inner>, mut ctx: Context) -> Response {
     }
     let shared = app.hooks.clone();
     let runtime = tokio::runtime::Handle::current();
+    let tasks = app.tasks.clone();
     response.map(|body| {
         body.on_drop(move || {
-            runtime.spawn(async move {
-                let hooks = route.as_ref().map_or(&*shared, |route| &route.hooks);
-                for hook in &hooks.done {
-                    if let Err(err) = hook.run(&mut ctx).await {
-                        log(&err, &ctx);
+            tasks.spawn_on(
+                async move {
+                    let hooks = route.as_ref().map_or(&*shared, |route| &route.hooks);
+                    for hook in &hooks.done {
+                        if let Err(err) = hook.run(&mut ctx).await {
+                            log(&err, &ctx);
+                        }
                     }
-                }
-            });
+                },
+                &runtime,
+            );
         })
     })
 }

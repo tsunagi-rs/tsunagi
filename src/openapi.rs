@@ -1,15 +1,18 @@
 use std::{
     any::{TypeId, type_name},
+    collections::HashMap,
     sync::{Arc, OnceLock},
 };
 
 use bytes::Bytes;
-use http::Method;
+use http::{Method, Uri};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Derived, Error, Html, Plugin, Response, Schema, Tsunagi, app::Detail, router::Pattern,
-    schema::Registry,
+    Derived, Error, Html, Plugin, Response, Schema, Tsunagi,
+    app::Detail,
+    router::Pattern,
+    schema::{Registry, optional},
 };
 
 /// Something an argument relies on, checked when the app is built.
@@ -36,6 +39,16 @@ pub(crate) enum Location {
     Path,
     Query,
     Header,
+}
+
+impl Location {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Path => "path",
+            Self::Query => "query",
+            Self::Header => "header",
+        }
+    }
 }
 
 /// Describes a route while the app is built.
@@ -109,21 +122,25 @@ impl Operation {
         let schema = T::schema(&mut self.registry);
         let object = self.registry.resolve(&schema).clone();
         let Some(properties) = object["properties"].as_object() else {
-            // A plain value, like `Params<u64>`.
-            if location == Location::Path {
-                match self.names.len() {
-                    0 if T::OPTIONAL => {}
-                    0 => {
-                        self.problems.push("takes `Params`, but its path has no parameters".into())
-                    }
-                    1 => {}
-                    _ => self
-                        .problems
-                        .push("needs a struct in `Params` for several parameters".into()),
+            let is_map = object["type"].is_null() || object["type"] == "object";
+            if location != Location::Path {
+                if object.get("oneOf").is_some() || !is_map {
+                    let place = location.name();
+                    self.problems
+                        .push(format!("reads the {place} into something not a struct or map"));
                 }
-                for name in self.names.clone() {
+                return;
+            }
+            // A plain value, like `Params<u64>`.
+            match self.names.as_slice() {
+                [] if T::OPTIONAL || is_map => {}
+                [] => self.problems.push("takes `Params`, but its path has no parameters".into()),
+                [name] => {
+                    let name = name.clone();
                     self.parameter(location, &name, true, &schema);
                 }
+                _ if is_map => {}
+                _ => self.problems.push("needs a struct in `Params` for several parameters".into()),
             }
             return;
         };
@@ -143,24 +160,18 @@ impl Operation {
     }
 
     fn parameter(&mut self, location: Location, name: &str, required: bool, schema: &Value) {
-        let place = match location {
-            Location::Path => "path",
-            Location::Query => "query",
-            Location::Header => "header",
-        };
+        let place = location.name();
         if self.parameters.iter().any(|p| p["in"] == place && p["name"] == name) {
             return;
         }
         // Text cannot be null, so `Option` shows only as "not required".
         let mut schema = schema.clone();
-        if let Some([inner, null]) = schema["anyOf"].as_array().map(Vec::as_slice)
-            && null["type"] == "null"
-        {
-            let inner = inner.clone();
+        if let Some(Value::Object(inner)) = optional(&schema).cloned() {
             let outer = schema.as_object_mut().expect("has anyOf");
             outer.remove("anyOf");
-            if let Value::Object(inner) = inner {
-                outer.extend(inner);
+            for (key, value) in inner {
+                // Constraints of the field are stricter than those of its type.
+                outer.entry(key).or_insert(value);
             }
         }
         let mut parameter = json!({
@@ -273,25 +284,29 @@ impl Plugin for OpenApi {
         let path = self.path.trim_end_matches('/').to_owned();
         let escape =
             |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
-        // Relative, so that it also works below a prefix.
-        let last = path.rsplit('/').next().unwrap_or_default();
-        let page = Bytes::from(format!(
-            r#"<!doctype html>
+        let title = escape(&self.title);
+        let page = move |uri: Uri| {
+            // Relative, so that it also works below a prefix or behind a proxy.
+            let url = match uri.path().rsplit('/').next() {
+                None | Some("") => "json".to_owned(),
+                Some(last) => format!("{}/json", escape(last)),
+            };
+            Html(format!(
+                r#"<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{}</title>
+<title>{title}</title>
 </head>
 <body>
-<script id="api-reference" data-url="{}/json"></script>
+<script id="api-reference" data-url="{url}"></script>
 <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
 </body>
 </html>
-"#,
-            escape(&self.title),
-            escape(last),
-        ));
+"#
+            ))
+        };
         let document = self.document.clone();
         let json = move || -> Result<Response, Error> {
             let document = document.get().ok_or_else(|| Error::internal("app is not built"))?;
@@ -302,7 +317,7 @@ impl Plugin for OpenApi {
             );
             Ok(response)
         };
-        app.get_with(&path, move || Html(page.clone()), |route| route.hide())
+        app.get_with(&path, page, |route| route.hide())
             .get_with(&format!("{path}/json"), json, |route| route.hide())
             .document(self)
     }
@@ -311,6 +326,9 @@ impl Plugin for OpenApi {
 /// Gathers the documentation of all routes.
 #[derive(Default)]
 pub(crate) struct Collector {
+    /// Path and parameter names by shape: OpenAPI does not allow `/{a}` next to
+    /// `/{b}`.
+    shapes: HashMap<String, (String, Vec<String>)>,
     paths: Map<String, Value>,
     pub(crate) schemas: Map<String, Value>,
 }
@@ -326,7 +344,18 @@ impl Collector {
         // OpenAPI has no notion of "any method", nor of other methods.
         const KNOWN: [&str; 7] = ["GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH"];
         let Some(method) = method.filter(|m| KNOWN.contains(&m.as_str())) else { return };
-        let item = self.paths.entry(path.to_openapi()).or_insert_with(|| json!({}));
-        item[method.as_str().to_ascii_lowercase()] = op.document(detail);
+        let (key, names) = self
+            .shapes
+            .entry(path.shape())
+            .or_insert_with(|| (path.to_openapi(), op.names.clone()));
+        let mut document = op.document(detail);
+        for parameter in document["parameters"].as_array_mut().into_iter().flatten() {
+            let position = op.names.iter().position(|name| parameter["name"] == *name);
+            if let Some(position) = position.filter(|_| parameter["in"] == "path") {
+                parameter["name"] = names[position].clone().into();
+            }
+        }
+        let item = self.paths.entry(key.clone()).or_insert_with(|| json!({}));
+        item[method.as_str().to_ascii_lowercase()] = document;
     }
 }

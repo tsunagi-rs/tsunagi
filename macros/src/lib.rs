@@ -71,10 +71,14 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
     let container = Serde::parse(&input.attrs)?;
     let docs = doc_comment(&input.attrs);
 
+    if let (Some(_), Data::Struct(_)) = (&container.tag, &input.data) {
+        return Err(Error::new(name.span(), "#[serde(tag)] is only supported on enums"));
+    }
+
     let (schema, validate) = match &input.data {
         Data::Struct(data) => match &data.fields {
             Fields::Named(fields) => {
-                let fields = parse_fields(&fields.named, container.rename_all, container.default)?;
+                let fields = parse_fields(&fields.named, container.rename_all, container.optional)?;
                 let schema = object_schema(&fields);
                 let checks = fields.iter().map(|f| {
                     let ident = f.ident;
@@ -112,13 +116,13 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
     };
 
     let docs = docs.map(|d| quote!(::tsunagi::__private::put(&mut schema, "description", #d);));
-    let title = name.to_string();
+    let title = unraw(name);
     let generics = with_schema_bounds(input);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     Ok(quote! {
         impl #impl_generics ::tsunagi::Schema for #name #ty_generics #where_clause {
             fn schema(registry: &mut ::tsunagi::schema::Registry) -> ::tsunagi::__private::Value {
-                registry.component(::std::any::type_name::<Self>(), #title, |registry| {
+                registry.component::<Self>(#title, |registry| {
                     #[allow(unused_mut)]
                     let mut schema = #schema;
                     #docs
@@ -151,7 +155,7 @@ fn expand_enum(
             continue;
         }
         let ident = &variant.ident;
-        let wire = serde.name(&ident.to_string(), container.rename_all, true);
+        let wire = serde.name(&unraw(ident), container.rename_all, true);
         let tag = container.tag.as_ref();
         match &variant.fields {
             Fields::Unit => match tag {
@@ -184,7 +188,7 @@ fn expand_enum(
                 let fields = parse_fields(&fields.named, serde.rename_all, false)?;
                 schemas.push(wrap_variant(object_schema(&fields), tag, &wire));
                 let bindings: Vec<_> =
-                    fields.iter().map(|f| format_ident!("field_{}", f.ident)).collect();
+                    fields.iter().map(|f| format_ident!("field_{}", unraw(f.ident))).collect();
                 let idents = fields.iter().map(|f| f.ident);
                 let checks = fields.iter().zip(&bindings).map(|(f, b)| f.checks(quote!(#b)));
                 let enter = tag.is_none().then(|| quote!(path.push(#wire);));
@@ -239,6 +243,12 @@ fn wrap_variant(inner: TokenStream, tag: Option<&String>, wire: &str) -> TokenSt
     }
 }
 
+/// The name without the `r#` of raw identifiers.
+fn unraw(ident: &syn::Ident) -> String {
+    let name = ident.to_string();
+    name.strip_prefix("r#").map(ToOwned::to_owned).unwrap_or(name)
+}
+
 struct Property<'a> {
     ident: &'a syn::Ident,
     ty: &'a syn::Type,
@@ -273,13 +283,11 @@ fn parse_fields<'a>(
             continue;
         }
         let ident = field.ident.as_ref().expect("named field");
-        let raw = ident.to_string();
-        let raw = raw.strip_prefix("r#").unwrap_or(&raw);
         out.push(Property {
             ident,
             ty: &field.ty,
-            wire: serde.name(raw, rename_all, false),
-            default: all_default || serde.default,
+            wire: serde.name(&unraw(ident), rename_all, false),
+            default: all_default || serde.optional,
             docs: doc_comment(&field.attrs),
             rules: Rules::parse(&field.attrs)?,
         });
@@ -320,7 +328,7 @@ struct Serde {
     rename: Option<String>,
     rename_all: Option<Case>,
     tag: Option<String>,
-    default: bool,
+    optional: bool,
     skip: bool,
 }
 
@@ -340,15 +348,18 @@ impl Serde {
                     }
                     "tag" => out.tag = Some(meta.value()?.parse::<LitStr>()?.value()),
                     "skip" => out.skip = true,
-                    "default" => {
-                        out.default = true;
+                    // The schema describes both directions, so a field that is missing
+                    // in one of them cannot be required.
+                    "default" | "skip_serializing" | "skip_serializing_if"
+                    | "skip_deserializing" => {
+                        out.optional = true;
                         if meta.input.peek(Token![=]) {
                             meta.value()?.parse::<Expr>()?;
                         }
                     }
                     // These change the wire format in ways the schema would get wrong.
                     key @ ("flatten" | "untagged" | "content" | "rename" | "rename_all"
-                    | "rename_all_fields" | "from" | "try_from" | "into") => {
+                    | "rename_all_fields" | "from" | "try_from" | "into" | "transparent" | "with" | "serialize_with" | "deserialize_with") => {
                         return Err(meta.error(format!(
                             "this form of #[serde({key})] is not supported by Schema; implement Schema by hand"
                         )));
@@ -454,7 +465,8 @@ const FORMATS: [&str; 7] = ["email", "uuid", "uri", "date", "date-time", "ipv4",
 #[derive(Default)]
 struct Rules {
     limits: Vec<(&'static str, &'static str, LitInt)>,
-    bounds: Vec<(&'static str, &'static str, Expr)>,
+    /// `minimum` and `maximum`, which have the same name in JSON Schema.
+    bounds: Vec<(&'static str, Number)>,
     pattern: Option<LitStr>,
     format: Option<LitStr>,
     docs: Vec<(&'static str, Expr)>,
@@ -480,15 +492,11 @@ impl Rules {
                     "max_items" => {
                         out.limits.push(("max_items", "maxItems", meta.value()?.parse()?))
                     }
-                    "minimum" => {
-                        out.bounds.push(("minimum", "minimum", number(meta.value()?.parse()?)?))
-                    }
-                    "maximum" => {
-                        out.bounds.push(("maximum", "maximum", number(meta.value()?.parse()?)?))
-                    }
+                    "minimum" => out.bounds.push(("minimum", number(meta.value()?.parse()?)?)),
+                    "maximum" => out.bounds.push(("maximum", number(meta.value()?.parse()?)?)),
                     "pattern" => {
                         let pattern: LitStr = meta.value()?.parse()?;
-                        if let Err(err) = regex_syntax::parse(&pattern.value()) {
+                        if let Err(err) = regex::Regex::new(&pattern.value()) {
                             return Err(Error::new(
                                 pattern.span(),
                                 format!("invalid pattern: {err}"),
@@ -521,7 +529,7 @@ impl Rules {
 
     fn schema(&self) -> TokenStream {
         let limits = self.limits.iter().map(|(_, key, value)| quote!((#key, #value)));
-        let bounds = self.bounds.iter().map(|(_, key, value)| quote!((#key, #value)));
+        let bounds = self.bounds.iter().map(|(key, Number { json, .. })| quote!((#key, #json)));
         let pattern = self.pattern.iter().map(|value| quote!(("pattern", #value)));
         let format = self.format.iter().map(|value| quote!(("format", #value)));
         let docs = self.docs.iter().map(|(key, value)| quote!((#key, #value)));
@@ -540,9 +548,9 @@ impl Rules {
             let check = format_ident!("{name}");
             quote!(::tsunagi::schema::check::#check(#value, #limit, path, issues);)
         });
-        let bounds = self.bounds.iter().map(|(name, _, bound)| {
+        let bounds = self.bounds.iter().map(|(name, Number { bound, .. })| {
             let check = format_ident!("{name}");
-            quote!(::tsunagi::schema::check::#check(#value, (#bound) as f64, path, issues);)
+            quote!(::tsunagi::schema::check::#check(#value, #bound, path, issues);)
         });
         let pattern = self.pattern.iter().map(|pattern| {
             quote! {{
@@ -561,14 +569,33 @@ impl Rules {
     }
 }
 
+/// A number as a JSON value and as a bound for the check.
+struct Number {
+    json: TokenStream,
+    bound: TokenStream,
+}
+
 /// Accepts a number literal with an optional minus sign.
-fn number(expr: Expr) -> Result<Expr> {
-    let literal = match &expr {
-        Expr::Unary(ExprUnary { op: UnOp::Neg(_), expr, .. }) => expr,
-        other => other,
+fn number(expr: Expr) -> Result<Number> {
+    let (literal, negative) = match &expr {
+        Expr::Unary(ExprUnary { op: UnOp::Neg(_), expr, .. }) => (&**expr, true),
+        other => (other, false),
     };
+    let num = quote!(::tsunagi::schema::check::Num);
     match literal {
-        Expr::Lit(ExprLit { lit: Lit::Int(_) | Lit::Float(_), .. }) => Ok(expr),
+        Expr::Lit(ExprLit { lit: Lit::Int(int), .. }) => {
+            let value = int.base10_parse::<i128>()? * if negative { -1 } else { 1 };
+            let json = match (i64::try_from(value), u64::try_from(value)) {
+                (Ok(value), _) => quote!(#value),
+                (_, Ok(value)) => quote!(#value),
+                _ => return Err(Error::new(expr.span(), "this number does not fit into 64 bits")),
+            };
+            Ok(Number { json, bound: quote!(#num::Int(#value)) })
+        }
+        Expr::Lit(ExprLit { lit: Lit::Float(float), .. }) => {
+            let value = float.base10_parse::<f64>()? * if negative { -1.0 } else { 1.0 };
+            Ok(Number { json: quote!(#value), bound: quote!(#num::Float(#value)) })
+        }
         _ => Err(Error::new(expr.span(), "expected a number")),
     }
 }
