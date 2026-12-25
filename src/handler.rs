@@ -49,6 +49,8 @@ pub mod kind {
     pub enum Route {}
     /// Returns the response to use instead.
     pub enum Map {}
+    /// Talks over a WebSocket and returns when it is done.
+    pub enum Socket {}
     /// May return a response.
     pub enum Hook {}
     /// Returns nothing, but may fail.
@@ -92,6 +94,20 @@ impl<T: IntoOutcome> Convert<kind::Hook> for T {
     type Value = Outcome;
     fn convert(self) -> Result<Outcome, Error> {
         Ok(self.into_outcome()?.map_or(Outcome::Continue, Outcome::Respond))
+    }
+}
+
+impl Convert<kind::Socket> for () {
+    type Value = ();
+    fn convert(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl<E: Into<Error> + Send + 'static> Convert<kind::Socket> for Result<(), E> {
+    type Value = ();
+    fn convert(self) -> Result<(), Error> {
+        self.map_err(Into::into)
     }
 }
 
@@ -233,11 +249,11 @@ handler!(A B C D E F);
 handler!(A B C D E F G);
 handler!(A B C D E F G H);
 
-type Call<T> = dyn Fn(&mut Context) -> Result<Step<T>, Error> + Send + Sync;
+pub(crate) type Call<T> = dyn Fn(&mut Context) -> Result<Step<T>, Error> + Send + Sync;
 
 /// A handler with its type erased.
 pub(crate) struct Erased<T> {
-    call: Arc<Call<T>>,
+    pub(crate) call: Arc<Call<T>>,
     pub(crate) prepare: fn(&mut Context) -> Result<(), Error>,
     pub(crate) describe: fn(&mut Operation),
     /// Whether the function carries values, which may differ between instances.

@@ -214,6 +214,7 @@ pub mod check {
     };
 
     use super::{Cow, Issue, Path};
+    use crate::File;
     use regex::Regex;
 
     /// Text for length, pattern and format checks.
@@ -315,7 +316,51 @@ pub mod check {
         }
     }
 
+    /// Uploads for size and type checks.
+    #[diagnostic::on_unimplemented(message = "this constraint only works on files, not `{Self}`")]
+    pub trait Uploads {
+        /// The files, if any.
+        fn files(&self) -> &[File];
+    }
+    impl Uploads for File {
+        fn files(&self) -> &[File] {
+            std::slice::from_ref(self)
+        }
+    }
+    impl Uploads for Vec<File> {
+        fn files(&self) -> &[File] {
+            self
+        }
+    }
+    impl<T: Uploads> Uploads for Option<T> {
+        fn files(&self) -> &[File] {
+            self.as_ref().map_or(&[], T::files)
+        }
+    }
+
     type Issues = Vec<Issue>;
+
+    /// No file with more than `max` bytes.
+    pub fn max_size(value: &impl Uploads, max: usize, path: &Path, issues: &mut Issues) {
+        if value.files().iter().any(|file| file.data.len() > max) {
+            path.report(issues, format!("must have at most {max} bytes"));
+        }
+    }
+
+    /// Only files claiming to be of a type like `image/png` or `image/*`.
+    pub fn content_type(value: &impl Uploads, wanted: &str, path: &Path, issues: &mut Issues) {
+        let fits = |file: &File| {
+            let found = file.content_type.as_deref().unwrap_or_default();
+            let found = found.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+            match wanted.strip_suffix('*') {
+                Some(prefix) => found.starts_with(prefix),
+                None => found == wanted,
+            }
+        };
+        if !value.files().iter().all(fits) {
+            path.report(issues, format!("must be of type {wanted}"));
+        }
+    }
 
     /// At least `min` characters.
     pub fn min_length(value: &impl Text, min: usize, path: &Path, issues: &mut Issues) {

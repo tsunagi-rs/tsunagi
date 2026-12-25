@@ -13,9 +13,11 @@ use serde_json::error::Category;
 
 use crate::{
     Context, Error, Operation, Response, Schema,
+    context::Shared,
+    file::Part,
     openapi::{Location, Need},
     schema::Path,
-    values,
+    values::{self, Raw},
 };
 
 /// Something a handler or hook can ask for as an argument.
@@ -91,7 +93,8 @@ macro_rules! input {
 }
 
 input! {
-    /// The request body, from JSON, a URL-encoded form or plain text.
+    /// The request body, from JSON, a form (URL-encoded or multipart) or
+    /// plain text.
     Body, |op| op.body::<T>(), read_body::<T>
 }
 input! {
@@ -119,39 +122,51 @@ input! {
 
 fn read_body<T: Input>(ctx: &Context) -> Result<T, Error> {
     let body = ctx.body().ok_or_else(|| Error::parse("the body was not read"))?;
-    let content_type = ctx
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .map_or("application/json", |value| value.to_str().unwrap_or_default());
-    let essence = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    match essence.as_str() {
+    match ctx.content_type().as_str() {
         "application/x-www-form-urlencoded" => {
-            values::from_pairs("body", &form_urlencoded::parse(body).collect::<Vec<_>>())
+            values::from_pairs("body", &values::parse_form(body))
         }
+        "multipart/form-data" => match &ctx.parts {
+            Some(Ok(parts)) => {
+                let pairs: Vec<_> = parts
+                    .iter()
+                    .map(|(key, part)| {
+                        let value = match part {
+                            Part::Text(text) => Raw::Text(text.into()),
+                            Part::File(file) => Raw::File(file),
+                        };
+                        (key.into(), value)
+                    })
+                    .collect();
+                values::from_pairs("body", &pairs)
+            }
+            Some(Err(err)) => Err(err.clone()),
+            None => Err(Error::parse("the body was not read")),
+        },
         "text/plain" => {
             let text = std::str::from_utf8(body).map_err(|_| Error::parse("invalid UTF-8"))?;
             values::from_text("body", text)
         }
-        json if json == "application/json" || json.ends_with("+json") => read_json(body),
+        json if json == "application/json" || json.ends_with("+json") => read_json("body", body),
         other => Err(Error::unsupported_media_type(other)),
     }
 }
 
-fn read_json<T: Input>(body: &[u8]) -> Result<T, Error> {
+pub(crate) fn read_json<T: Input>(on: &str, body: &[u8]) -> Result<T, Error> {
     // Lets an optional body be left out.
     let body = if body.is_empty() { b"null" } else { body };
     let mut json = serde_json::Deserializer::from_slice(body);
     let value: T = serde_path_to_error::deserialize(&mut json).map_err(|err| {
         let message = err.inner().to_string();
         match err.inner().classify() {
-            Category::Data => Error::validation("body", &[values::issue(err.path(), &message)]),
+            Category::Data => Error::validation(on, &[values::issue(err.path(), &message)]),
             _ => Error::parse(format!("invalid JSON: {message}")),
         }
     })?;
     json.end().map_err(|err| Error::parse(format!("invalid JSON: {err}")))?;
     let mut issues = Vec::new();
     value.validate(&mut Path::default(), &mut issues);
-    if issues.is_empty() { Ok(value) } else { Err(Error::validation("body", &issues)) }
+    if issues.is_empty() { Ok(value) } else { Err(Error::validation(on, &issues)) }
 }
 
 /// The raw body.
@@ -352,6 +367,49 @@ impl Cookies {
 impl Extract for Cookies {
     fn extract(ctx: &mut Context) -> Result<Self, Error> {
         Ok(ctx.cookies())
+    }
+}
+
+/// Cookies that clients can read but not change, as they carry a signature.
+///
+/// Requires [`Tsunagi::cookie_secrets`](crate::Tsunagi::cookie_secrets).
+#[derive(Clone)]
+pub struct SignedCookies {
+    cookies: Cookies,
+    shared: Arc<Shared>,
+}
+
+impl SignedCookies {
+    /// The value of a cookie, if it is there and its signature is valid.
+    pub fn get(&self, name: &str) -> Option<String> {
+        let jar = self.cookies.lock();
+        let mut keys = self.shared.cookie_keys.iter();
+        keys.find_map(|key| Some(jar.signed(key).get(name)?.value().to_owned()))
+    }
+
+    /// Signs and sets a cookie. Otherwise like [`Cookies::set`].
+    pub fn set(&self, cookie: impl Into<Cookie<'static>>) {
+        let mut cookie = cookie.into();
+        if let Some(key) = self.shared.cookie_keys.first() {
+            self.cookies.lock().signed_mut(key).add(cookie.clone());
+            let signed = self.cookies.lock().get(cookie.name()).map(|c| c.value().to_owned());
+            cookie.set_value(signed.unwrap_or_default());
+            self.cookies.set(cookie);
+        }
+    }
+
+    /// Removes a cookie, see [`Cookies::remove`].
+    pub fn remove(&self, name: impl Into<String>) {
+        self.cookies.remove(name);
+    }
+}
+
+impl Extract for SignedCookies {
+    fn describe(op: &mut Operation) {
+        op.need(Need::CookieSecret);
+    }
+    fn extract(ctx: &mut Context) -> Result<Self, Error> {
+        Ok(Self { cookies: ctx.cookies(), shared: ctx.shared.clone() })
     }
 }
 

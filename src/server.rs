@@ -6,8 +6,9 @@ use hyper_util::{
     server::{conn::auto::Builder, graceful::GracefulShutdown},
 };
 use tokio::net::{TcpListener, ToSocketAddrs};
+use tokio_util::sync::CancellationToken;
 
-use crate::{App, RequestBody, Tsunagi};
+use crate::{App, RequestBody, Tsunagi, context::Connection};
 
 /// How long a client may take to send the request line and headers.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -24,7 +25,8 @@ impl Tsunagi {
 
 impl App {
     /// Serves the app until `shutdown` completes, then waits for open requests
-    /// and `on_after_response` hooks to finish, for up to 30 seconds.
+    /// and `on_after_response` hooks to finish, for up to 30 seconds. WebSockets
+    /// and server-sent events are asked to end right away.
     pub async fn serve(
         self,
         listener: TcpListener,
@@ -35,6 +37,9 @@ impl App {
         server.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_TIMEOUT);
         server.http2().timer(TokioTimer::new()).keep_alive_interval(HEADER_TIMEOUT);
         let graceful = GracefulShutdown::new();
+        // Also ends the long-lived connections if this future is dropped.
+        let stopping = CancellationToken::new();
+        let _guard = stopping.clone().drop_guard();
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
             let (stream, remote) = tokio::select! {
@@ -51,14 +56,18 @@ impl App {
             };
             let _ = stream.set_nodelay(true);
             let app = self.clone();
+            let shutdown = stopping.clone();
             let service = service_fn(move |mut request: http::Request<Incoming>| {
                 let app = app.clone();
+                let shutdown = shutdown.clone();
                 async move {
-                    request.extensions_mut().insert(remote);
+                    let upgrade = Some(hyper::upgrade::on(&mut request));
+                    request.extensions_mut().insert(Connection { remote, upgrade, shutdown });
                     Ok::<_, Infallible>(app.handle(request.map(RequestBody::incoming)).await)
                 }
             });
-            let connection = server.serve_connection(TokioIo::new(stream), service).into_owned();
+            let connection =
+                server.serve_connection_with_upgrades(TokioIo::new(stream), service).into_owned();
             let connection = graceful.watch(connection);
             tokio::spawn(async move {
                 if let Err(err) = connection.await {
@@ -67,6 +76,7 @@ impl App {
             });
         }
         drop(listener);
+        stopping.cancel();
         let finish = async {
             graceful.shutdown().await;
             self.tasks().close();

@@ -26,12 +26,16 @@ mod context;
 mod cors;
 mod error;
 mod extract;
+mod file;
 mod handler;
 mod openapi;
 mod response;
 mod router;
 pub mod schema;
 mod server;
+mod socket;
+mod sse;
+mod trace;
 mod values;
 
 pub use app::{App, BuildError, Plugin, RouteOptions, Tsunagi};
@@ -42,13 +46,17 @@ pub use cookie::Cookie;
 pub use cors::Cors;
 pub use error::{Error, ErrorCode};
 pub use extract::{
-    Body, Cookies, Derived, Extract, Headers, Params, Query, RemoteAddr, Set, State,
+    Body, Cookies, Derived, Extract, Headers, Params, Query, RemoteAddr, Set, SignedCookies, State,
 };
+pub use file::File;
 pub use handler::{Handler, IntoOutcome};
 pub use http::{HeaderMap, Method, StatusCode, Uri, header};
 pub use openapi::{OpenApi, Operation};
 pub use response::{Html, IntoResponse, Json, Redirect, Response, Status, redirect, status};
 pub use schema::Schema;
+pub use socket::{Frame, SocketMessage, Topics, WebSocket};
+pub use sse::{Event, Events, Sse, sse};
+pub use trace::{ServerTiming, Stage, Trace};
 pub use tsunagi_macros::{Schema, model};
 
 /// An HTTP request, as accepted by [`App::handle`].
@@ -58,6 +66,7 @@ pub type Request<B = RequestBody> = http::Request<B>;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::schema::{Object, keyed, one_of, put, tagged};
+    pub use crate::socket::{decode_json, encode_json};
     pub use regex::Regex;
     pub use serde;
     pub use serde_json::{Value, json};

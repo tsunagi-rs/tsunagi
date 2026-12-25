@@ -9,6 +9,8 @@ use futures_core::Stream;
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+
 use crate::Error;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -72,6 +74,8 @@ impl From<()> for RequestBody {
 /// The body of a response: either bytes or a stream.
 pub struct ResponseBody {
     inner: Outgoing,
+    /// Ends the body early.
+    stop: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
     /// Dropped together with the body, once the response is out.
     _on_drop: Option<OnDrop>,
 }
@@ -111,6 +115,11 @@ impl ResponseBody {
         Ok(serde_json::from_slice(&self.bytes().await?)?)
     }
 
+    pub(crate) fn until(mut self, token: CancellationToken) -> Self {
+        self.stop = Some(Box::pin(token.cancelled_owned()));
+        self
+    }
+
     pub(crate) fn on_drop(mut self, f: impl FnOnce() + Send + 'static) -> Self {
         self._on_drop = Some(OnDrop(Some(Box::new(f))));
         self
@@ -119,7 +128,7 @@ impl ResponseBody {
 
 impl From<Outgoing> for ResponseBody {
     fn from(inner: Outgoing) -> Self {
-        Self { inner, _on_drop: None }
+        Self { inner, stop: None, _on_drop: None }
     }
 }
 
@@ -137,6 +146,11 @@ impl Body for ResponseBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if let Some(stop) = &mut self.stop
+            && stop.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(None);
+        }
         match &mut self.inner {
             Outgoing::Bytes(body) => {
                 Pin::new(body).poll_frame(cx).map_err(|never: Infallible| match never {})
@@ -180,6 +194,10 @@ where
             .map(|item| item.map(|chunk| chunk.map(Frame::data).map_err(Into::into)))
     }
 }
+
+/// Marks responses that only end when the client leaves or the server stops.
+#[derive(Clone, Copy)]
+pub(crate) struct Endless;
 
 struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
 

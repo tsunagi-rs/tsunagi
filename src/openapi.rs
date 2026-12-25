@@ -23,6 +23,9 @@ pub(crate) enum Need {
     Body,
     Response,
     Error,
+    Socket,
+    CookieSecret,
+    Trace,
 }
 
 impl Need {
@@ -61,6 +64,8 @@ pub struct Operation {
     parameters: Vec<Value>,
     body: Option<Value>,
     responses: Map<String, Value>,
+    /// The messages of a WebSocket.
+    socket: Option<Value>,
     validates: bool,
 }
 
@@ -75,6 +80,7 @@ impl Operation {
             parameters: Vec::new(),
             body: None,
             responses: Map::new(),
+            socket: None,
             validates: false,
         }
     }
@@ -94,6 +100,11 @@ impl Operation {
         self.responses.insert(content_type.to_owned(), json!({ "schema": schema }));
     }
 
+    pub(crate) fn socket(&mut self, receive: Value, send: Value) {
+        // From the view of the server, like the rest of the document.
+        self.socket = Some(json!({ "receive": receive, "send": send }));
+    }
+
     pub(crate) fn need(&mut self, need: Need) {
         self.needs.push(need);
     }
@@ -108,8 +119,21 @@ impl Operation {
         // The handler is described first; it wins over hooks.
         if self.body.is_none() {
             let schema = T::schema(&mut self.registry);
-            let is_text = self.registry.resolve(&schema)["type"] == "string";
-            let content_type = if is_text { "text/plain" } else { "application/json" };
+            let resolved = self.registry.resolve(&schema);
+            let has_file = |schema: &Value| {
+                let mut schema = self.registry.resolve(schema);
+                if schema["type"] == "array" {
+                    schema = self.registry.resolve(&schema["items"]);
+                }
+                schema["format"] == "binary"
+            };
+            let content_type = if resolved["type"] == "string" {
+                "text/plain"
+            } else if resolved["properties"].as_object().is_some_and(|p| p.values().any(has_file)) {
+                "multipart/form-data"
+            } else {
+                "application/json"
+            };
             self.body = Some(json!({
                 "required": !T::OPTIONAL,
                 "content": { content_type: { "schema": schema } },
@@ -196,6 +220,11 @@ impl Operation {
             success["content"] = std::mem::take(&mut self.responses).into();
         }
         let mut out = json!({ "responses": { "200": success } });
+        if let Some(socket) = self.socket.take() {
+            // OpenAPI cannot describe WebSockets.
+            out["responses"] = json!({ "101": { "description": "Switches to a WebSocket" } });
+            out["x-websocket"] = socket;
+        }
         if self.validates {
             out["responses"]["422"] = json!({ "description": "The input is invalid" });
         }

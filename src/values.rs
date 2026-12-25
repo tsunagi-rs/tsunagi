@@ -7,18 +7,29 @@ use serde::{
     Deserialize,
     de::{
         self, DeserializeOwned, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess,
-        Unexpected, Visitor,
+        SeqAccess, Unexpected, Visitor,
         value::{Error, SeqDeserializer},
     },
     forward_to_deserialize_any,
 };
 
 use crate::{
-    Error as AppError, Schema,
+    Error as AppError, File, Schema, file,
     schema::{Issue, Path},
 };
 
-pub(crate) type Pair<'a> = (Cow<'a, str>, Cow<'a, str>);
+/// A value as it was sent.
+pub(crate) enum Raw<'a> {
+    Text(Cow<'a, str>),
+    File(&'a File),
+}
+
+pub(crate) type Pair<'a> = (Cow<'a, str>, Raw<'a>);
+
+/// Splits a query string or URL-encoded form.
+pub(crate) fn parse_form(text: &[u8]) -> Vec<Pair<'_>> {
+    form_urlencoded::parse(text).map(|(key, value)| (key, Raw::Text(value))).collect()
+}
 
 /// Reads a `T` from pairs. A `T` that is not a struct or map gets the first value.
 pub(crate) fn from_pairs<T: DeserializeOwned + Schema>(
@@ -30,7 +41,7 @@ pub(crate) fn from_pairs<T: DeserializeOwned + Schema>(
 
 /// Reads a `T` from a single piece of text.
 pub(crate) fn from_text<T: DeserializeOwned + Schema>(on: &str, text: &str) -> Result<T, AppError> {
-    read(on, Text(vec![text]))
+    read(on, Text(vec![Item::Text(text)]))
 }
 
 /// Deserializes and validates.
@@ -79,7 +90,7 @@ struct Pairs<'a>(&'a [Pair<'a>]);
 
 impl<'a> Pairs<'a> {
     fn first(&self) -> Text<'a> {
-        Text(self.0.first().map(|(_, value)| &**value).into_iter().collect())
+        Text(self.0.first().map(|(_, value)| value.into()).into_iter().collect())
     }
 }
 
@@ -129,21 +140,21 @@ impl<'de> Deserializer<'de> for Pairs<'de> {
 
 /// The pairs with repeated keys merged, in order of first appearance.
 struct Groups<'a> {
-    groups: std::vec::IntoIter<(&'a str, Vec<&'a str>)>,
-    values: Vec<&'a str>,
+    groups: std::vec::IntoIter<(&'a str, Vec<Item<'a>>)>,
+    values: Vec<Item<'a>>,
 }
 
 impl<'a> Groups<'a> {
     /// Linear, as clients can send a lot of keys.
     fn new(pairs: &'a [Pair<'a>]) -> Self {
         let mut positions = HashMap::new();
-        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        let mut groups: Vec<(&str, Vec<Item>)> = Vec::new();
         for (key, value) in pairs {
             let position = *positions.entry(&**key).or_insert_with(|| {
                 groups.push((key, Vec::new()));
                 groups.len() - 1
             });
-            groups[position].1.push(value);
+            groups[position].1.push(value.into());
         }
         Self { groups: groups.into_iter(), values: Vec::new() }
     }
@@ -158,7 +169,7 @@ impl<'de> MapAccess<'de> for Groups<'de> {
     ) -> Result<Option<K::Value>, Error> {
         let Some((key, values)) = self.groups.next() else { return Ok(None) };
         self.values = values;
-        seed.deserialize(Text(vec![key])).map(Some)
+        seed.deserialize(Text(vec![Item::Text(key)])).map(Some)
     }
 
     fn next_value_seed<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<S::Value, Error> {
@@ -167,12 +178,16 @@ impl<'de> MapAccess<'de> for Groups<'de> {
 }
 
 /// The values given for one key.
-struct Text<'a>(Vec<&'a str>);
+struct Text<'a>(Vec<Item<'a>>);
 
 impl<'a> Text<'a> {
     /// The last value wins when a single one is wanted.
     fn single(&self) -> Result<&'a str, Error> {
-        self.0.last().copied().ok_or_else(|| de::Error::custom("is required"))
+        match self.0.last() {
+            Some(Item::Text(text)) => Ok(text),
+            Some(Item::File(_)) => Err(de::Error::custom("expected text, not a file")),
+            None => Err(de::Error::custom("is required")),
+        }
     }
 }
 
@@ -225,13 +240,19 @@ impl<'de> Deserializer<'de> for Text<'de> {
     }
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Error> {
+        if name == file::TOKEN {
+            let Some(Item::File(file)) = self.0.last() else {
+                return Err(de::Error::custom("expected a file"));
+            };
+            return visitor.visit_newtype_struct(Upload(file));
+        }
         visitor.visit_newtype_struct(self)
     }
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        visitor.visit_seq(SeqDeserializer::new(self.0.into_iter().map(Item)))
+        visitor.visit_seq(SeqDeserializer::new(self.0.into_iter()))
     }
     fn deserialize_enum<V: Visitor<'de>>(
         self,
@@ -248,12 +269,80 @@ impl<'de> Deserializer<'de> for Text<'de> {
     }
 }
 
-/// One element of a repeated key.
-struct Item<'a>(&'a str);
+/// One value of a key.
+#[derive(Clone, Copy)]
+enum Item<'a> {
+    Text(&'a str),
+    File(&'a File),
+}
+
+impl<'a> From<&'a Raw<'a>> for Item<'a> {
+    fn from(raw: &'a Raw<'a>) -> Self {
+        match raw {
+            Raw::Text(text) => Self::Text(text),
+            Raw::File(file) => Self::File(file),
+        }
+    }
+}
 
 impl<'de> IntoDeserializer<'de, Error> for Item<'de> {
     type Deserializer = Text<'de>;
     fn into_deserializer(self) -> Text<'de> {
-        Text(vec![self.0])
+        Text(vec![self])
+    }
+}
+
+/// Hands a file over to its `Deserialize` implementation.
+struct Upload<'a>(&'a File);
+
+impl<'de> Deserializer<'de> for Upload<'de> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_seq(UploadFields { file: self.0, next: 0 })
+    }
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier
+        ignored_any
+    }
+}
+
+struct UploadFields<'a> {
+    file: &'a File,
+    next: usize,
+}
+
+impl<'de> SeqAccess<'de> for UploadFields<'de> {
+    type Error = Error;
+
+    fn next_element_seed<S: DeserializeSeed<'de>>(
+        &mut self,
+        seed: S,
+    ) -> Result<Option<S::Value>, Error> {
+        self.next += 1;
+        let text = |text: &'de Option<String>| Text(text.iter().map(|t| Item::Text(t)).collect());
+        match self.next {
+            1 => seed.deserialize(text(&self.file.name)).map(Some),
+            2 => seed.deserialize(text(&self.file.content_type)).map(Some),
+            3 => seed.deserialize(Owned(self.file.data.to_vec())).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Owned bytes, which serde has no ready-made deserializer for.
+struct Owned(Vec<u8>);
+
+impl<'de> Deserializer<'de> for Owned {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_byte_buf(self.0)
+    }
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier
+        ignored_any
     }
 }

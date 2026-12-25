@@ -20,6 +20,8 @@ pub enum ErrorCode {
     Validation,
     /// The code returned an error on purpose, with [`status`](crate::status).
     Status(StatusCode),
+    /// A WebSocket was closed while sending.
+    Disconnected,
     /// Any other error returned by a handler or hook.
     Internal,
 }
@@ -54,6 +56,11 @@ impl Error {
     /// The input was malformed. The message is sent to the client.
     pub fn parse(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Parse, StatusCode::BAD_REQUEST, message.into())
+    }
+
+    pub(crate) fn disconnected(message: impl Into<String>) -> Self {
+        // The status never gets anywhere.
+        Self::new(ErrorCode::Disconnected, StatusCode::INTERNAL_SERVER_ERROR, message.into())
     }
 
     pub(crate) fn not_found() -> Self {

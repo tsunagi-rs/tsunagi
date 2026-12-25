@@ -1,15 +1,20 @@
 use std::{any::TypeId, collections::HashSet, fmt, sync::Arc};
 
+use cookie::Key;
 use http::{Method, StatusCode};
 use tokio_util::task::TaskTracker;
+use tracing::Instrument;
 
 use crate::{
-    Context, Error, ErrorCode, OpenApi, Operation, RequestBody, Response, ResponseBody,
-    context::TypeMap,
+    Context, Error, ErrorCode, OpenApi, Operation, RequestBody, Response, ResponseBody, Topics,
+    body::Endless,
+    context::{Shared, TypeMap},
     handler::{Erased, Handler, Outcome, kind},
     openapi::{Collector, Need},
     router::{Pattern, Router},
     schema::Registry,
+    socket,
+    trace::Stage,
 };
 
 const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
@@ -86,6 +91,8 @@ struct Definition {
     origin: Option<Origin>,
     hooks: Vec<Hook>,
     detail: Detail,
+    body_limit: Option<usize>,
+    is_socket: bool,
 }
 
 /// Hooks and documentation for a single route, see
@@ -94,6 +101,7 @@ struct Definition {
 pub struct RouteOptions {
     hooks: Vec<Hook>,
     detail: Detail,
+    body_limit: Option<usize>,
 }
 
 /// Something that extends an app.
@@ -131,6 +139,7 @@ pub struct Tsunagi {
     routes: Vec<Definition>,
     documents: Vec<OpenApi>,
     body_limit: Option<usize>,
+    cookie_keys: Vec<Key>,
 }
 
 impl Default for Tsunagi {
@@ -203,6 +212,31 @@ hooks! {
 }
 
 impl RouteOptions {
+    /// Applies reusable options, the counterpart of Elysia's macros.
+    ///
+    /// ```
+    /// # use tsunagi::{RouteOptions, Tsunagi, status};
+    /// fn role(name: &'static str) -> impl FnOnce(RouteOptions) -> RouteOptions {
+    ///     move |route| {
+    ///         route.tag(name).before_handle(move || (name != "admin").then(|| status(403, "no")))
+    ///     }
+    /// }
+    ///
+    /// let app = Tsunagi::new()
+    ///     .get_with("/admin", || "hi", role("admin"))
+    ///     .get_with("/stats", || "42", |route| route.with(role("admin")).summary("Statistics"));
+    /// ```
+    pub fn with(self, options: impl FnOnce(Self) -> Self) -> Self {
+        options(self)
+    }
+
+    /// Limits the size of the body, instead of the app's limit. For WebSockets
+    /// it applies to each message.
+    pub fn body_limit(mut self, bytes: usize) -> Self {
+        self.body_limit = Some(bytes);
+        self
+    }
+
     /// A short title for the documentation.
     pub fn summary(mut self, text: impl Into<String>) -> Self {
         self.detail.summary = Some(text.into());
@@ -244,6 +278,7 @@ impl Tsunagi {
             routes: Vec::new(),
             documents: Vec::new(),
             body_limit: None,
+            cookie_keys: Vec::new(),
         }
     }
 
@@ -311,10 +346,53 @@ impl Tsunagi {
     }
 
     fn add<M>(
-        mut self,
+        self,
         method: Option<Method>,
         path: &str,
         handler: impl Handler<kind::Route, M, Value = Response>,
+        options: impl FnOnce(RouteOptions) -> RouteOptions,
+    ) -> Self {
+        self.define(method, path, Erased::new(handler), false, options)
+    }
+
+    /// Adds a WebSocket.
+    ///
+    /// ```
+    /// # use tsunagi::{Error, Params, Tsunagi, WebSocket};
+    /// let app = Tsunagi::new().ws("/chat/:room", |mut ws: WebSocket, room: Params<String>| async move {
+    ///     ws.subscribe(&*room);
+    ///     while let Some(message) = ws.recv().await? {
+    ///         ws.publish(&room, &message)?;
+    ///     }
+    ///     Ok::<_, Error>(())
+    /// });
+    /// # app.build();
+    /// ```
+    ///
+    /// Hooks run as for any route, before the connection is established.
+    /// Browsers let every website connect and send along cookies, so check the
+    /// `origin` header if that matters; [`Cors::origins`](crate::Cors::origins)
+    /// does.
+    pub fn ws<M>(self, path: &str, handler: impl Handler<kind::Socket, M, Value = ()>) -> Self {
+        self.ws_with(path, handler, |options| options)
+    }
+
+    /// Adds a WebSocket with its own hooks and documentation.
+    pub fn ws_with<M>(
+        self,
+        path: &str,
+        handler: impl Handler<kind::Socket, M, Value = ()>,
+        options: impl FnOnce(RouteOptions) -> RouteOptions,
+    ) -> Self {
+        self.define(Some(Method::GET), path, socket::upgrade(handler), true, options)
+    }
+
+    fn define(
+        mut self,
+        method: Option<Method>,
+        path: &str,
+        handler: Erased<Response>,
+        is_socket: bool,
         options: impl FnOnce(RouteOptions) -> RouteOptions,
     ) -> Self {
         let options = options(RouteOptions::default());
@@ -323,10 +401,12 @@ impl Tsunagi {
         self.push_route(Definition {
             method,
             path: path.to_owned(),
-            handler: Erased::new(handler),
+            handler,
             origin: None,
             hooks,
             detail: options.detail,
+            body_limit: options.body_limit,
+            is_socket,
         });
         self
     }
@@ -375,6 +455,24 @@ impl Tsunagi {
     /// the outermost app's setting counts.
     pub fn body_limit(mut self, bytes: usize) -> Self {
         self.body_limit = Some(bytes);
+        self
+    }
+
+    /// Sets the secrets for [`SignedCookies`](crate::SignedCookies). The first
+    /// one signs; the others are still accepted, so that a secret can be replaced
+    /// without logging everyone out.
+    ///
+    /// # Panics
+    ///
+    /// If there is no secret, or one with less than 32 bytes.
+    #[track_caller]
+    pub fn cookie_secrets<T: AsRef<[u8]>>(mut self, secrets: impl IntoIterator<Item = T>) -> Self {
+        self.cookie_keys.clear();
+        for secret in secrets {
+            assert!(secret.as_ref().len() >= 32, "a cookie secret needs at least 32 bytes");
+            self.cookie_keys.push(Key::derive_from(secret.as_ref()));
+        }
+        assert!(!self.cookie_keys.is_empty(), "there must be a cookie secret");
         self
     }
 
@@ -436,6 +534,9 @@ impl Tsunagi {
             self.push(hook);
         }
         self.state.merge(child.state);
+        if self.cookie_keys.is_empty() {
+            self.cookie_keys = child.cookie_keys;
+        }
         self.documents.extend(child.documents);
         self
     }
@@ -461,11 +562,16 @@ impl Tsunagi {
         let mut collector = Collector::default();
         let mut registry = Registry::default();
 
+        let body_limit = self.body_limit.unwrap_or(DEFAULT_BODY_LIMIT);
+        let has_secret = !self.cookie_keys.is_empty();
+        let mut traced = false;
         let mut op = Operation::new(Registry::default(), &Pattern::default());
         for hook in self.hooks.iter().filter(|h| h.phase == Phase::Request) {
             (hook.run.describe)(&mut op);
-            let checker = Checker { state: &self.state, provided: &HashSet::new() };
+            let provided = &HashSet::new();
+            let checker = Checker { state: &self.state, provided, has_secret, is_socket: false };
             for need in op.needs.drain(..) {
+                traced |= matches!(need, Need::Trace);
                 if let Some(problem) = checker.check(need, Some(Phase::Request)) {
                     problems.push(format!("an on_request hook {problem}"));
                 }
@@ -484,7 +590,8 @@ impl Tsunagi {
             };
             for pattern in patterns {
                 let mut op = Operation::new(std::mem::take(&mut registry), &pattern);
-                let reads_body = inspect(route, &self.state, &mut op);
+                let needs = inspect(route, &self.state, has_secret, &mut op);
+                traced |= needs.trace;
                 problems.extend(op.problems.drain(..).map(|p| format!("{label} {p}")));
                 if !route.detail.hidden {
                     collector.add(route.method.as_ref(), &pattern, &mut op, &route.detail);
@@ -494,7 +601,8 @@ impl Tsunagi {
                     path: pattern.to_string().into(),
                     handler: route.handler.clone(),
                     hooks: Hooks::new(&route.hooks),
-                    reads_body,
+                    reads_body: needs.body,
+                    body_limit: route.body_limit.unwrap_or(body_limit),
                 };
                 let inserted = router.insert(route.method.clone(), &pattern, Arc::new(compiled));
                 if let Err(err) = inserted {
@@ -513,24 +621,46 @@ impl Tsunagi {
         }
         Ok(App(Arc::new(Inner {
             router,
-            state: Arc::new(self.state),
             hooks: Arc::new(Hooks::new(&self.hooks)),
-            body_limit: self.body_limit.unwrap_or(DEFAULT_BODY_LIMIT),
-            tasks: TaskTracker::new(),
+            shared: Arc::new(Shared {
+                state: self.state,
+                topics: Topics::default(),
+                cookie_keys: self.cookie_keys,
+                tasks: TaskTracker::new(),
+                traced,
+            }),
         })))
     }
 }
 
-/// Describes a route and checks its needs. Returns whether it reads the body.
-fn inspect(route: &Definition, state: &TypeMap, op: &mut Operation) -> bool {
+/// What has to be done for a route.
+#[derive(Default)]
+struct Needs {
+    body: bool,
+    trace: bool,
+}
+
+impl Needs {
+    fn add(&mut self, needs: &[Need]) {
+        self.body |= needs.iter().any(|need| matches!(need, Need::Body));
+        self.trace |= needs.iter().any(|need| matches!(need, Need::Trace));
+    }
+}
+
+/// Describes a route and checks its needs.
+fn inspect(route: &Definition, state: &TypeMap, has_secret: bool, op: &mut Operation) -> Needs {
     // The handler comes first because its documentation wins.
     (route.handler.describe)(op);
     let handler_needs = std::mem::take(&mut op.needs);
-    let mut reads_body = handler_needs.iter().any(|need| matches!(need, Need::Body));
+    let mut summary = Needs::default();
+    summary.add(&handler_needs);
+    if route.is_socket && !handler_needs.iter().any(|need| matches!(need, Need::Socket)) {
+        op.problems.push("does not take a `WebSocket`".into());
+    }
 
     let mut provided = HashSet::new();
     let check = |needs: Vec<Need>, phase, provided: &HashSet<TypeId>, op: &mut Operation| {
-        let checker = Checker { state, provided };
+        let checker = Checker { state, provided, has_secret, is_socket: route.is_socket };
         for need in needs {
             if let Some(problem) = checker.check(need, phase) {
                 op.problems.push(problem);
@@ -541,7 +671,7 @@ fn inspect(route: &Definition, state: &TypeMap, op: &mut Operation) -> bool {
         for hook in route.hooks.iter().filter(|h| h.phase == phase) {
             (hook.run.describe)(op);
             let needs = std::mem::take(&mut op.needs);
-            reads_body |= needs.iter().any(|need| matches!(need, Need::Body));
+            summary.add(&needs);
             check(needs, Some(phase), provided, op);
             provided.extend(op.provides.drain(..));
         }
@@ -558,12 +688,14 @@ fn inspect(route: &Definition, state: &TypeMap, op: &mut Operation) -> bool {
         visit(phase, &mut HashSet::new(), op);
     }
     check(handler_needs, None, &provided, op);
-    reads_body
+    summary
 }
 
 struct Checker<'a> {
     state: &'a TypeMap,
     provided: &'a HashSet<TypeId>,
+    has_secret: bool,
+    is_socket: bool,
 }
 
 impl Checker<'_> {
@@ -581,6 +713,12 @@ impl Checker<'_> {
             }),
             Need::Body if phase == Some(Phase::Request) => {
                 Some("needs the body, which is not read yet".into())
+            }
+            Need::Socket if phase.is_some() || !self.is_socket => {
+                Some("takes a `WebSocket`, which only handlers added with `ws` can".into())
+            }
+            Need::CookieSecret if !self.has_secret => {
+                Some("needs `SignedCookies`, but there are no cookie_secrets".into())
             }
             Need::Response if phase != Some(Phase::Map) => {
                 Some("takes the `Response`, which only map_response hooks can".into())
@@ -638,6 +776,7 @@ struct Route {
     handler: Erased<Response>,
     hooks: Hooks,
     reads_body: bool,
+    body_limit: usize,
 }
 
 /// A finished app. Cheap to clone.
@@ -646,12 +785,9 @@ pub struct App(Arc<Inner>);
 
 struct Inner {
     router: Router<Route>,
-    state: Arc<TypeMap>,
     /// Those of the outermost instance, for requests without a route.
     hooks: Arc<Hooks>,
-    body_limit: usize,
-    /// Running `on_after_response` hooks.
-    tasks: TaskTracker,
+    shared: Arc<Shared>,
 }
 
 /// Runs hooks until one answers.
@@ -670,21 +806,32 @@ async fn first_response(
 }
 
 impl Route {
-    async fn run(&self, ctx: &mut Context, body_limit: usize) -> Result<Response, Error> {
+    async fn run(&self, ctx: &mut Context) -> Result<Response, Error> {
+        ctx.body_limit = self.body_limit;
         if self.reads_body {
-            ctx.read_body(body_limit).await?;
+            ctx.read_body().await?;
+            ctx.end_stage(Stage::Body);
         }
         first_response(&self.hooks.transform, ctx).await?;
+        ctx.end_stage(Stage::Transform);
         (self.handler.prepare)(ctx)?;
-        let mut response = match first_response(&self.hooks.before, ctx).await? {
+        ctx.end_stage(Stage::Validation);
+        let early = first_response(&self.hooks.before, ctx).await?;
+        ctx.end_stage(Stage::BeforeHandle);
+        let mut response = match early {
             Some(response) => response,
-            None => self.handler.run(ctx).await?,
+            None => {
+                let response = self.handler.run(ctx).await?;
+                ctx.end_stage(Stage::Handle);
+                response
+            }
         };
         for hook in &self.hooks.after {
             if let Outcome::Respond(replacement) = hook.run(ctx).await? {
                 response = replacement;
             }
         }
+        ctx.end_stage(Stage::AfterHandle);
         for hook in &self.hooks.map {
             ctx.response = Some(response);
             match hook.run(ctx).await? {
@@ -692,13 +839,14 @@ impl Route {
                 _ => unreachable!("map_response hooks always respond"),
             }
         }
+        ctx.end_stage(Stage::MapResponse);
         Ok(response)
     }
 }
 
 impl App {
     pub(crate) fn tasks(&self) -> &TaskTracker {
-        &self.0.tasks
+        &self.0.shared.tasks
     }
 
     /// Answers a request directly, without a server. Useful in tests.
@@ -716,8 +864,9 @@ impl App {
         request: http::Request<B>,
     ) -> impl Future<Output = Response> + Send + use<B> {
         let (parts, body) = request.into_parts();
-        let ctx = Context::new(parts, body.into(), self.0.state.clone());
-        respond(self.0.clone(), ctx)
+        let ctx = Context::new(parts, body.into(), self.0.shared.clone());
+        let span = tracing::info_span!("request", method = %ctx.method(), path = ctx.uri().path());
+        respond(self.0.clone(), ctx).instrument(span)
     }
 }
 
@@ -728,8 +877,9 @@ async fn respond(app: Arc<Inner>, mut ctx: Context) -> Response {
         Ok(None) => match app.router.find(ctx.method(), ctx.uri().path()) {
             Ok(found) => {
                 ctx.params = found.params;
+                ctx.end_stage(Stage::Request);
                 ctx.route = Some(found.value.path.clone());
-                route.insert(found.value).run(&mut ctx, app.body_limit).await
+                route.insert(found.value).run(&mut ctx).await
             }
             Err(err) => Err(err),
         },
@@ -738,7 +888,11 @@ async fn respond(app: Arc<Inner>, mut ctx: Context) -> Response {
     let hooks = route.as_ref().map_or(&*app.hooks, |route| &route.hooks);
     let mut response = match result {
         Ok(response) => response,
-        Err(err) => handle_error(err, &hooks.error, &mut ctx).await,
+        Err(err) => {
+            let response = handle_error(err, &hooks.error, &mut ctx).await;
+            ctx.end_stage(Stage::Error);
+            response
+        }
     };
 
     if let Err(err) = apply_changes(&mut ctx, &mut response) {
@@ -757,16 +911,23 @@ async fn respond(app: Arc<Inner>, mut ctx: Context) -> Response {
     } else if ctx.method() == Method::HEAD {
         response = strip_body(response);
     }
+    if let Some(connection) = &ctx.connection
+        && response.extensions_mut().remove::<Endless>().is_some()
+    {
+        let shutdown = connection.shutdown.clone();
+        response = response.map(|body| body.until(shutdown));
+    }
     if hooks.done.is_empty() {
         return response;
     }
     let shared = app.hooks.clone();
     let runtime = tokio::runtime::Handle::current();
-    let tasks = app.tasks.clone();
+    let tasks = app.shared.tasks.clone();
     response.map(|body| {
         body.on_drop(move || {
             tasks.spawn_on(
                 async move {
+                    ctx.end_stage(Stage::Send);
                     let hooks = route.as_ref().map_or(&*shared, |route| &route.hooks);
                     for hook in &hooks.done {
                         if let Err(err) = hook.run(&mut ctx).await {
@@ -811,7 +972,7 @@ async fn handle_error(error: Error, hooks: &[Erased<Outcome>], ctx: &mut Context
 
 fn log(error: &Error, ctx: &Context) {
     if error.code() == ErrorCode::Internal {
-        tracing::error!(method = %ctx.method(), path = ctx.uri().path(), "{error}");
+        tracing::error!(route = ctx.route(), "{error}");
     }
 }
 

@@ -8,9 +8,17 @@ use std::{
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Uri, header, request::Parts};
+use hyper::upgrade::OnUpgrade;
 use percent_encoding::percent_decode_str;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::{Cookies, Error, RequestBody, Response, Set, extract, values::Pair};
+use crate::{
+    Cookies, Error, RequestBody, Response, Set, Topics, Trace, extract,
+    file::{self, Part},
+    socket::Slot,
+    trace::Stage,
+    values::{self, Pair, Raw},
+};
 
 /// Values by type.
 #[derive(Default, Clone)]
@@ -34,6 +42,27 @@ impl TypeMap {
     }
 }
 
+/// What all requests to an app have in common.
+pub(crate) struct Shared {
+    pub(crate) state: TypeMap,
+    pub(crate) topics: Topics,
+    /// The first one signs, all of them verify.
+    pub(crate) cookie_keys: Vec<cookie::Key>,
+    /// Running WebSockets and `on_after_response` hooks.
+    pub(crate) tasks: TaskTracker,
+    /// Whether anything asks for a [`Trace`].
+    pub(crate) traced: bool,
+}
+
+/// The connection a request came in on. The server adds it to the request.
+#[derive(Clone)]
+pub(crate) struct Connection {
+    pub(crate) remote: SocketAddr,
+    pub(crate) upgrade: Option<OnUpgrade>,
+    /// Asks long-lived connections to end.
+    pub(crate) shutdown: CancellationToken,
+}
+
 /// Everything known about the request being handled.
 ///
 /// Handlers do not see it; they ask for the parts they need. It is what an
@@ -42,13 +71,18 @@ pub struct Context {
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    remote: Option<SocketAddr>,
+    pub(crate) connection: Option<Connection>,
+    pub(crate) slot: Option<Slot>,
+    pub(crate) trace: Option<Trace>,
+    pub(crate) body_limit: usize,
     pub(crate) route: Option<Arc<str>>,
     pub(crate) params: Vec<(Arc<str>, String)>,
-    pub(crate) state: Arc<TypeMap>,
+    pub(crate) shared: Arc<Shared>,
     values: Vec<(TypeId, Box<dyn Any + Send + Sync>)>,
     unread: Option<RequestBody>,
     body: Option<Bytes>,
+    /// The parts of a multipart body. An error only matters to who reads them.
+    pub(crate) parts: Option<Result<Vec<(String, Part)>, Error>>,
     pub(crate) set: Option<Set>,
     pub(crate) cookies: Option<Cookies>,
     pub(crate) response: Option<Response>,
@@ -56,18 +90,22 @@ pub struct Context {
 }
 
 impl Context {
-    pub(crate) fn new(parts: Parts, body: RequestBody, state: Arc<TypeMap>) -> Self {
+    pub(crate) fn new(mut parts: Parts, body: RequestBody, shared: Arc<Shared>) -> Self {
         Self {
             method: parts.method,
             uri: parts.uri,
             headers: parts.headers,
-            remote: parts.extensions.get().copied(),
+            connection: parts.extensions.remove(),
+            slot: None,
+            trace: shared.traced.then(Trace::start),
+            body_limit: 0,
             route: None,
             params: Vec::new(),
-            state,
+            shared,
             values: Vec::new(),
             unread: Some(body),
             body: None,
+            parts: None,
             set: None,
             cookies: None,
             response: None,
@@ -92,7 +130,7 @@ impl Context {
 
     /// The address of the client, if the request came over the network.
     pub fn remote_addr(&self) -> Option<SocketAddr> {
-        self.remote
+        self.connection.as_ref().map(|connection| connection.remote)
     }
 
     /// The pattern of the matched route, like `/users/:id`.
@@ -114,7 +152,7 @@ impl Context {
 
     /// Shared state registered with [`Tsunagi::state`](crate::Tsunagi::state).
     pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.state.get()
+        self.shared.state.get()
     }
 
     /// A value stored for this request.
@@ -151,26 +189,48 @@ impl Context {
             .clone()
     }
 
-    pub(crate) async fn read_body(&mut self, limit: usize) -> Result<(), Error> {
+    pub(crate) async fn read_body(&mut self) -> Result<(), Error> {
         if let Some(body) = self.unread.take() {
-            self.body = Some(body.read(limit).await?);
+            let body = body.read(self.body_limit).await?;
+            if self.content_type() == "multipart/form-data" {
+                let header = self.headers[header::CONTENT_TYPE].to_str().unwrap_or_default();
+                self.parts = Some(file::parse(header, body.clone()).await);
+            }
+            self.body = Some(body);
         }
         Ok(())
     }
 
+    /// The type of the body, without parameters. JSON if the client names none.
+    pub(crate) fn content_type(&self) -> String {
+        let value = self.headers.get(header::CONTENT_TYPE);
+        let value = value.map_or("application/json", |v| v.to_str().unwrap_or_default());
+        value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+    }
+
+    pub(crate) fn end_stage(&mut self, stage: Stage) {
+        if let Some(trace) = &mut self.trace {
+            trace.end(stage);
+        }
+    }
+
     pub(crate) fn query_pairs(&self) -> Vec<Pair<'_>> {
-        form_urlencoded::parse(self.uri.query().unwrap_or_default().as_bytes()).collect()
+        values::parse_form(self.uri.query().unwrap_or_default().as_bytes())
     }
 
     pub(crate) fn param_pairs(&self) -> Vec<Pair<'_>> {
         let pairs = self.params.iter();
-        pairs.map(|(key, value)| (Cow::Borrowed(&**key), Cow::Borrowed(&**value))).collect()
+        pairs
+            .map(|(key, value)| (Cow::Borrowed(&**key), Raw::Text(Cow::Borrowed(&**value))))
+            .collect()
     }
 
     pub(crate) fn header_pairs(&self) -> Vec<Pair<'_>> {
         let pairs = self.headers.iter();
         pairs
-            .filter_map(|(key, value)| Some((key.as_str().into(), value.to_str().ok()?.into())))
+            .filter_map(|(key, value)| {
+                Some((key.as_str().into(), Raw::Text(value.to_str().ok()?.into())))
+            })
             .collect()
     }
 }

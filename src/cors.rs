@@ -2,7 +2,8 @@ use http::{HeaderMap, Method, StatusCode, header};
 
 use crate::{Plugin, Set, Tsunagi};
 
-/// Lets web pages of other origins use the API.
+/// Lets web pages of other origins use the API. With a list of origins, others
+/// cannot open WebSockets either; include your own origin then.
 ///
 /// ```
 /// # use tsunagi::{Cors, Tsunagi};
@@ -69,6 +70,12 @@ impl Plugin for Cors {
                         set.append("vary", "access-control-request-headers");
                     }
                 }
+            }
+            // Browsers do not enforce CORS for WebSockets.
+            let is_socket =
+                text(header::UPGRADE).is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+            if is_socket && allowed.is_none() && headers.contains_key(header::ORIGIN) {
+                return Some(StatusCode::FORBIDDEN);
             }
             preflight.then_some(StatusCode::NO_CONTENT)
         })

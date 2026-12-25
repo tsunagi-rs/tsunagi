@@ -47,6 +47,24 @@ pub fn model(
                 <::tsunagi::Json<Self> as ::tsunagi::IntoResponse>::describe(op)
             }
         }
+
+        impl #impl_generics ::tsunagi::SocketMessage for #name #ty_generics
+        where
+            Self: ::tsunagi::__private::serde::de::DeserializeOwned + ::std::marker::Sync,
+            #predicates
+        {
+            fn decode(frame: ::tsunagi::Frame) -> ::std::result::Result<Self, ::tsunagi::Error> {
+                ::tsunagi::__private::decode_json(frame)
+            }
+            fn encode(&self) -> ::std::result::Result<::tsunagi::Frame, ::tsunagi::Error> {
+                ::tsunagi::__private::encode_json(self)
+            }
+            fn schema(
+                registry: &mut ::tsunagi::schema::Registry,
+            ) -> ::tsunagi::__private::Value {
+                <Self as ::tsunagi::Schema>::schema(registry)
+            }
+        }
     }
     .into()
 }
@@ -469,6 +487,7 @@ struct Rules {
     bounds: Vec<(&'static str, Number)>,
     pattern: Option<LitStr>,
     format: Option<LitStr>,
+    content_type: Option<LitStr>,
     docs: Vec<(&'static str, Expr)>,
 }
 
@@ -492,6 +511,10 @@ impl Rules {
                     "max_items" => {
                         out.limits.push(("max_items", "maxItems", meta.value()?.parse()?))
                     }
+                    "max_size" => {
+                        out.limits.push(("max_size", "maxLength", meta.value()?.parse()?));
+                    }
+                    "content_type" => out.content_type = Some(meta.value()?.parse()?),
                     "minimum" => out.bounds.push(("minimum", number(meta.value()?.parse()?)?)),
                     "maximum" => out.bounds.push(("maximum", number(meta.value()?.parse()?)?)),
                     "pattern" => {
@@ -518,7 +541,7 @@ impl Rules {
                     "example" => out.docs.push(("example", meta.value()?.parse()?)),
                     _ => return Err(meta.error(
                         "unknown constraint, expected one of: min_length, max_length, min_items, \
-                         max_items, minimum, maximum, pattern, format, description, example",
+                         max_items, minimum, maximum, max_size, content_type, pattern, format, description, example",
                     )),
                 }
                 Ok(())
@@ -532,8 +555,10 @@ impl Rules {
         let bounds = self.bounds.iter().map(|(key, Number { json, .. })| quote!((#key, #json)));
         let pattern = self.pattern.iter().map(|value| quote!(("pattern", #value)));
         let format = self.format.iter().map(|value| quote!(("format", #value)));
+        let content_type =
+            self.content_type.iter().map(|value| quote!(("contentMediaType", #value)));
         let docs = self.docs.iter().map(|(key, value)| quote!((#key, #value)));
-        let all = limits.chain(bounds).chain(pattern).chain(format).chain(docs);
+        let all = limits.chain(bounds).chain(pattern).chain(format).chain(content_type).chain(docs);
         let puts = all.map(|pair| {
             quote! {{
                 let (key, value) = #pair;
@@ -565,7 +590,10 @@ impl Rules {
             .format
             .iter()
             .map(|format| quote!(::tsunagi::schema::check::format(#value, #format, path, issues);));
-        quote!(#(#limits)* #(#bounds)* #(#pattern)* #(#format)*)
+        let content_type = self.content_type.iter().map(
+            |wanted| quote!(::tsunagi::schema::check::content_type(#value, #wanted, path, issues);),
+        );
+        quote!(#(#limits)* #(#bounds)* #(#pattern)* #(#format)* #(#content_type)*)
     }
 }
 
