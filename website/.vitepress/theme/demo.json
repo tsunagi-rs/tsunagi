@@ -1,0 +1,25 @@
+{
+  "response": [
+    {
+      "path": "/name",
+      "message": "must have at least 3 characters"
+    },
+    {
+      "path": "/age",
+      "message": "must be at least 18"
+    }
+  ],
+  "schema": {
+    "name": {
+      "type": "string",
+      "minLength": 3
+    },
+    "age": {
+      "type": "integer",
+      "minimum": 18,
+      "maximum": 255
+    }
+  },
+  "client": "  export type User = {\n    name: string\n    age: number\n  }",
+  "mistakes": "invalid app:\n- GET /hits needs `State<u64>`, but the app has no such state\n- GET /me needs `Derived<u32>`, but nothing derives it before\n- GET /users/:id takes `Params` with `name`, which its path lacks\n- GET /users/:id takes `Params` with `age`, which its path lacks"
+}

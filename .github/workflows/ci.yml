@@ -22,6 +22,14 @@ jobs:
       - run: cargo test --all-targets -- --include-ignored
       - run: cargo test --doc
 
+  # The examples of the website, which are doctests.
+  website:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test -p website
+
   lint:
     runs-on: ubuntu-latest
     steps:

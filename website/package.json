@@ -1,0 +1,16 @@
+{
+  "name": "tsunagi-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "preview": "vitepress preview"
+  },
+  "devDependencies": {
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@fontsource-variable/nunito": "^5.3.1",
+    "vitepress": "1.6.4",
+    "vue": "^3.5.48"
+  }
+}

@@ -10,6 +10,7 @@
 One type gives you parsing, validation, JSON, OpenAPI docs and a typed client.<br>
 Handlers stay plain functions.
 
+[Website and guide](https://justkatze.github.io/tsunagi/) ·
 [Quick start](#quick-start) ·
 [Tour](#a-short-tour) ·
 [TypeScript client](#a-typed-client-for-your-frontend) ·

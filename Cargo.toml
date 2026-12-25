@@ -1,5 +1,6 @@
 [workspace]
-members = ["macros"]
+members = ["macros", "website"]
+default-members = ["."]
 
 [package]
 name = "tsunagi-web"
@@ -7,12 +8,13 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "An ergonomic web framework for Rust, modelled after ElysiaJS"
+homepage = "https://justkatze.github.io/tsunagi/"
 repository = "https://github.com/JustKatze/tsunagi"
 license = "MIT"
 readme = "README.md"
 keywords = ["web", "framework", "http", "openapi", "elysia"]
 categories = ["web-programming::http-server", "web-programming::websocket"]
-exclude = [".github"]
+exclude = [".github", "website"]
 
 # The name `tsunagi` was taken on crates.io.
 [lib]
