@@ -67,7 +67,7 @@ pub type Request<B = RequestBody> = http::Request<B>;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::schema::{Object, keyed, one_of, put, tagged};
-    pub use crate::socket::{decode_json, encode_json};
+    pub use crate::socket::Model;
     pub use regex::Regex;
     pub use serde;
     pub use serde_json::{Value, json};

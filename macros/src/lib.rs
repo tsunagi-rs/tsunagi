@@ -48,23 +48,7 @@ pub fn model(
             }
         }
 
-        impl #impl_generics ::tsunagi::SocketMessage for #name #ty_generics
-        where
-            Self: ::tsunagi::__private::serde::de::DeserializeOwned + ::std::marker::Sync,
-            #predicates
-        {
-            fn decode(frame: ::tsunagi::Frame) -> ::std::result::Result<Self, ::tsunagi::Error> {
-                ::tsunagi::__private::decode_json(frame)
-            }
-            fn encode(&self) -> ::std::result::Result<::tsunagi::Frame, ::tsunagi::Error> {
-                ::tsunagi::__private::encode_json(self)
-            }
-            fn schema(
-                registry: &mut ::tsunagi::schema::Registry,
-            ) -> ::tsunagi::__private::Value {
-                <Self as ::tsunagi::Schema>::schema(registry)
-            }
-        }
+        impl #impl_generics ::tsunagi::__private::Model for #name #ty_generics #where_clause {}
     }
     .into()
 }

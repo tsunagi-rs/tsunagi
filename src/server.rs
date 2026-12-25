@@ -6,7 +6,7 @@ use hyper_util::{
     server::{conn::auto::Builder, graceful::GracefulShutdown},
 };
 use tokio::net::{TcpListener, ToSocketAddrs};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{App, RequestBody, Tsunagi, context::Connection};
 
@@ -38,6 +38,7 @@ impl App {
         server.http2().timer(TokioTimer::new()).keep_alive_interval(HEADER_TIMEOUT);
         let graceful = GracefulShutdown::new();
         // Also ends the long-lived connections if this future is dropped.
+        let tasks = TaskTracker::new();
         let stopping = CancellationToken::new();
         let _guard = stopping.clone().drop_guard();
         let mut shutdown = std::pin::pin!(shutdown);
@@ -56,13 +57,18 @@ impl App {
             };
             let _ = stream.set_nodelay(true);
             let app = self.clone();
-            let shutdown = stopping.clone();
+            let (shutdown, tasks) = (stopping.clone(), tasks.clone());
             let service = service_fn(move |mut request: http::Request<Incoming>| {
                 let app = app.clone();
-                let shutdown = shutdown.clone();
+                let (shutdown, tasks) = (shutdown.clone(), tasks.clone());
                 async move {
                     let upgrade = Some(hyper::upgrade::on(&mut request));
-                    request.extensions_mut().insert(Connection { remote, upgrade, shutdown });
+                    request.extensions_mut().insert(Connection {
+                        remote,
+                        upgrade,
+                        shutdown,
+                        tasks,
+                    });
                     Ok::<_, Infallible>(app.handle(request.map(RequestBody::incoming)).await)
                 }
             });
@@ -79,8 +85,8 @@ impl App {
         stopping.cancel();
         let finish = async {
             graceful.shutdown().await;
-            self.tasks().close();
-            self.tasks().wait().await;
+            tasks.close();
+            tasks.wait().await;
         };
         if tokio::time::timeout(SHUTDOWN_TIMEOUT, finish).await.is_err() {
             tracing::warn!("shut down with requests still open");

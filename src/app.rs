@@ -1,9 +1,8 @@
-use std::{any::TypeId, collections::HashSet, fmt, sync::Arc};
+use std::{any::TypeId, collections::HashSet, fmt, panic::AssertUnwindSafe, sync::Arc};
 
-use cookie::Key;
+use futures_util::FutureExt;
 use http::{Method, StatusCode};
 use serde_json::Value;
-use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
 use crate::{
@@ -140,7 +139,7 @@ pub struct Tsunagi {
     routes: Vec<Definition>,
     documents: Vec<OpenApi>,
     body_limit: Option<usize>,
-    cookie_keys: Vec<Key>,
+    cookie_secrets: Vec<Vec<u8>>,
 }
 
 impl Default for Tsunagi {
@@ -279,7 +278,7 @@ impl Tsunagi {
             routes: Vec::new(),
             documents: Vec::new(),
             body_limit: None,
-            cookie_keys: Vec::new(),
+            cookie_secrets: Vec::new(),
         }
     }
 
@@ -468,12 +467,12 @@ impl Tsunagi {
     /// If there is no secret, or one with less than 32 bytes.
     #[track_caller]
     pub fn cookie_secrets<T: AsRef<[u8]>>(mut self, secrets: impl IntoIterator<Item = T>) -> Self {
-        self.cookie_keys.clear();
+        self.cookie_secrets.clear();
         for secret in secrets {
             assert!(secret.as_ref().len() >= 32, "a cookie secret needs at least 32 bytes");
-            self.cookie_keys.push(Key::derive_from(secret.as_ref()));
+            self.cookie_secrets.push(secret.as_ref().to_vec());
         }
-        assert!(!self.cookie_keys.is_empty(), "there must be a cookie secret");
+        assert!(!self.cookie_secrets.is_empty(), "there must be a cookie secret");
         self
     }
 
@@ -535,8 +534,8 @@ impl Tsunagi {
             self.push(hook);
         }
         self.state.merge(child.state);
-        if self.cookie_keys.is_empty() {
-            self.cookie_keys = child.cookie_keys;
+        if self.cookie_secrets.is_empty() {
+            self.cookie_secrets = child.cookie_secrets;
         }
         self.documents.extend(child.documents);
         self
@@ -564,7 +563,7 @@ impl Tsunagi {
         let mut registry = Registry::default();
 
         let body_limit = self.body_limit.unwrap_or(DEFAULT_BODY_LIMIT);
-        let has_secret = !self.cookie_keys.is_empty();
+        let has_secret = !self.cookie_secrets.is_empty();
         let mut traced = false;
         let mut op = Operation::new(Registry::default(), &Pattern::default());
         for hook in self.hooks.iter().filter(|h| h.phase == Phase::Request) {
@@ -575,6 +574,21 @@ impl Tsunagi {
                 traced |= matches!(need, Need::Trace);
                 if let Some(problem) = checker.check(need, Some(Phase::Request)) {
                     problems.push(format!("an on_request hook {problem}"));
+                }
+            }
+        }
+        // These also run for requests without a route.
+        for phase in [Phase::Error, Phase::Done] {
+            for hook in self.hooks.iter().filter(|h| h.phase == phase) {
+                (hook.run.describe)(&mut op);
+                let provided = &HashSet::new();
+                let checker =
+                    Checker { state: &self.state, provided, has_secret, is_socket: false };
+                for need in op.needs.drain(..) {
+                    traced |= matches!(need, Need::Trace);
+                    if let Some(problem) = checker.check(need, Some(phase)) {
+                        problems.push(format!("an on_error or on_after_response hook {problem}"));
+                    }
                 }
             }
         }
@@ -627,8 +641,7 @@ impl Tsunagi {
             shared: Arc::new(Shared {
                 state: self.state,
                 topics: Topics::default(),
-                cookie_keys: self.cookie_keys,
-                tasks: TaskTracker::new(),
+                cookie_secrets: self.cookie_secrets,
                 traced,
             }),
         })))
@@ -813,29 +826,28 @@ impl Route {
     async fn run(&self, ctx: &mut Context) -> Result<Response, Error> {
         ctx.body_limit = self.body_limit;
         if self.reads_body {
+            ctx.begin_stage(Stage::Body);
             ctx.read_body().await?;
-            ctx.end_stage(Stage::Body);
         }
+        ctx.begin_stage(Stage::Transform);
         first_response(&self.hooks.transform, ctx).await?;
-        ctx.end_stage(Stage::Transform);
+        ctx.begin_stage(Stage::Validation);
         (self.handler.prepare)(ctx)?;
-        ctx.end_stage(Stage::Validation);
-        let early = first_response(&self.hooks.before, ctx).await?;
-        ctx.end_stage(Stage::BeforeHandle);
-        let mut response = match early {
+        ctx.begin_stage(Stage::BeforeHandle);
+        let mut response = match first_response(&self.hooks.before, ctx).await? {
             Some(response) => response,
             None => {
-                let response = self.handler.run(ctx).await?;
-                ctx.end_stage(Stage::Handle);
-                response
+                ctx.begin_stage(Stage::Handle);
+                self.handler.run(ctx).await?
             }
         };
+        ctx.begin_stage(Stage::AfterHandle);
         for hook in &self.hooks.after {
             if let Outcome::Respond(replacement) = hook.run(ctx).await? {
                 response = replacement;
             }
         }
-        ctx.end_stage(Stage::AfterHandle);
+        ctx.begin_stage(Stage::MapResponse);
         for hook in &self.hooks.map {
             ctx.response = Some(response);
             match hook.run(ctx).await? {
@@ -843,7 +855,6 @@ impl Route {
                 _ => unreachable!("map_response hooks always respond"),
             }
         }
-        ctx.end_stage(Stage::MapResponse);
         Ok(response)
     }
 }
@@ -851,10 +862,6 @@ impl Route {
 impl App {
     pub(crate) fn document(&self) -> &Value {
         &self.0.document
-    }
-
-    pub(crate) fn tasks(&self) -> &TaskTracker {
-        &self.0.shared.tasks
     }
 
     /// Answers a request directly, without a server. Useful in tests.
@@ -885,9 +892,13 @@ async fn respond(app: Arc<Inner>, mut ctx: Context) -> Response {
         Ok(None) => match app.router.find(ctx.method(), ctx.uri().path()) {
             Ok(found) => {
                 ctx.params = found.params;
-                ctx.end_stage(Stage::Request);
                 ctx.route = Some(found.value.path.clone());
-                route.insert(found.value).run(&mut ctx).await
+                let run = route.insert(found.value).run(&mut ctx);
+                // Without this, a panic would cut off the connection.
+                AssertUnwindSafe(run)
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| Err(Error::internal("a handler or hook panicked")))
             }
             Err(err) => Err(err),
         },
@@ -897,9 +908,8 @@ async fn respond(app: Arc<Inner>, mut ctx: Context) -> Response {
     let mut response = match result {
         Ok(response) => response,
         Err(err) => {
-            let response = handle_error(err, &hooks.error, &mut ctx).await;
-            ctx.end_stage(Stage::Error);
-            response
+            ctx.begin_stage(Stage::Error);
+            handle_error(err, &hooks.error, &mut ctx).await
         }
     };
 
@@ -925,26 +935,30 @@ async fn respond(app: Arc<Inner>, mut ctx: Context) -> Response {
         let shutdown = connection.shutdown.clone();
         response = response.map(|body| body.until(shutdown));
     }
+    ctx.begin_stage(Stage::Send);
     if hooks.done.is_empty() {
         return response;
     }
     let shared = app.hooks.clone();
     let runtime = tokio::runtime::Handle::current();
-    let tasks = app.shared.tasks.clone();
+    let tasks = ctx.connection.as_ref().map(|connection| connection.tasks.clone());
     response.map(|body| {
         body.on_drop(move || {
-            tasks.spawn_on(
-                async move {
-                    ctx.end_stage(Stage::Send);
-                    let hooks = route.as_ref().map_or(&*shared, |route| &route.hooks);
-                    for hook in &hooks.done {
-                        if let Err(err) = hook.run(&mut ctx).await {
-                            log(&err, &ctx);
-                        }
+            let run = async move {
+                if let Some(trace) = &mut ctx.trace {
+                    trace.finish();
+                }
+                let hooks = route.as_ref().map_or(&*shared, |route| &route.hooks);
+                for hook in &hooks.done {
+                    if let Err(err) = hook.run(&mut ctx).await {
+                        log(&err, &ctx);
                     }
-                },
-                &runtime,
-            );
+                }
+            };
+            match tasks {
+                Some(tasks) => tasks.spawn_on(run, &runtime),
+                None => runtime.spawn(run),
+            };
         })
     })
 }

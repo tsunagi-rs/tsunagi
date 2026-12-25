@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use cookie::{Cookie, CookieJar};
+use cookie::{Cookie, CookieJar, Key};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use serde::de::DeserializeOwned;
 use serde_json::error::Category;
@@ -152,7 +152,7 @@ fn read_body<T: Input>(ctx: &Context) -> Result<T, Error> {
     }
 }
 
-pub(crate) fn read_json<T: Input>(on: &str, body: &[u8]) -> Result<T, Error> {
+pub(crate) fn read_json<T: Schema + DeserializeOwned>(on: &str, body: &[u8]) -> Result<T, Error> {
     // Lets an optional body be left out.
     let body = if body.is_empty() { b"null" } else { body };
     let mut json = serde_json::Deserializer::from_slice(body);
@@ -383,15 +383,18 @@ impl SignedCookies {
     /// The value of a cookie, if it is there and its signature is valid.
     pub fn get(&self, name: &str) -> Option<String> {
         let jar = self.cookies.lock();
-        let mut keys = self.shared.cookie_keys.iter();
-        keys.find_map(|key| Some(jar.signed(key).get(name)?.value().to_owned()))
+        let mut secrets = self.shared.cookie_secrets.iter();
+        secrets.find_map(|secret| {
+            Some(jar.signed(&cookie_key(secret, name)).get(name)?.value().to_owned())
+        })
     }
 
     /// Signs and sets a cookie. Otherwise like [`Cookies::set`].
     pub fn set(&self, cookie: impl Into<Cookie<'static>>) {
         let mut cookie = cookie.into();
-        if let Some(key) = self.shared.cookie_keys.first() {
-            self.cookies.lock().signed_mut(key).add(cookie.clone());
+        if let Some(secret) = self.shared.cookie_secrets.first() {
+            let key = cookie_key(secret, cookie.name());
+            self.cookies.lock().signed_mut(&key).add(cookie.clone());
             let signed = self.cookies.lock().get(cookie.name()).map(|c| c.value().to_owned());
             cookie.set_value(signed.unwrap_or_default());
             self.cookies.set(cookie);
@@ -402,6 +405,12 @@ impl SignedCookies {
     pub fn remove(&self, name: impl Into<String>) {
         self.cookies.remove(name);
     }
+}
+
+/// Every name has its own key. The signature covers only the value, so with a
+/// common key clients could move a value from one cookie to another.
+fn cookie_key(secret: &[u8], name: &str) -> Key {
+    Key::derive_from(&[secret, b"\0", name.as_bytes()].concat())
 }
 
 impl Extract for SignedCookies {

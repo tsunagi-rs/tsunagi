@@ -58,20 +58,27 @@ impl Stage {
 pub struct Trace {
     start: Instant,
     last: Instant,
+    current: Stage,
     stages: Vec<(Stage, Duration)>,
 }
 
 impl Trace {
     pub(crate) fn start() -> Self {
         let now = Instant::now();
-        Self { start: now, last: now, stages: Vec::with_capacity(10) }
+        Self { start: now, last: now, current: Stage::Request, stages: Vec::with_capacity(10) }
     }
 
-    /// Ends `stage`, which began when the previous one ended.
-    pub(crate) fn end(&mut self, stage: Stage) {
+    /// Ends the current stage and begins `stage`.
+    pub(crate) fn begin(&mut self, stage: Stage) {
         let now = Instant::now();
-        self.stages.push((stage, now - self.last));
+        self.stages.push((self.current, now - self.last));
+        self.current = stage;
         self.last = now;
+    }
+
+    /// Ends the last stage.
+    pub(crate) fn finish(&mut self) {
+        self.stages.push((self.current, self.last.elapsed()));
     }
 
     /// The finished stages in order.

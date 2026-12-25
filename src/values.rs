@@ -235,6 +235,10 @@ impl<'de> Deserializer<'de> for Text<'de> {
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         visitor.visit_borrowed_str(self.single()?)
     }
+    /// Unknown fields may be anything, also files.
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_unit()
+    }
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         if self.0.is_empty() { visitor.visit_none() } else { visitor.visit_some(self) }
     }
@@ -265,7 +269,7 @@ impl<'de> Deserializer<'de> for Text<'de> {
 
     forward_to_deserialize_any! {
         char str string bytes byte_buf unit unit_struct tuple tuple_struct map struct
-        identifier ignored_any
+        identifier
     }
 }
 

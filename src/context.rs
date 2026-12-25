@@ -7,7 +7,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, Method, Uri, header, request::Parts};
+use http::{HeaderMap, Method, Uri, Version, header, request::Parts};
 use hyper::upgrade::OnUpgrade;
 use percent_encoding::percent_decode_str;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -47,9 +47,7 @@ pub(crate) struct Shared {
     pub(crate) state: TypeMap,
     pub(crate) topics: Topics,
     /// The first one signs, all of them verify.
-    pub(crate) cookie_keys: Vec<cookie::Key>,
-    /// Running WebSockets and `on_after_response` hooks.
-    pub(crate) tasks: TaskTracker,
+    pub(crate) cookie_secrets: Vec<Vec<u8>>,
     /// Whether anything asks for a [`Trace`].
     pub(crate) traced: bool,
 }
@@ -61,6 +59,8 @@ pub(crate) struct Connection {
     pub(crate) upgrade: Option<OnUpgrade>,
     /// Asks long-lived connections to end.
     pub(crate) shutdown: CancellationToken,
+    /// Running WebSockets and `on_after_response` hooks.
+    pub(crate) tasks: TaskTracker,
 }
 
 /// Everything known about the request being handled.
@@ -71,6 +71,7 @@ pub struct Context {
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    version: Version,
     pub(crate) connection: Option<Connection>,
     pub(crate) slot: Option<Slot>,
     pub(crate) trace: Option<Trace>,
@@ -95,6 +96,7 @@ impl Context {
             method: parts.method,
             uri: parts.uri,
             headers: parts.headers,
+            version: parts.version,
             connection: parts.extensions.remove(),
             slot: None,
             trace: shared.traced.then(Trace::start),
@@ -126,6 +128,10 @@ impl Context {
     /// The request headers.
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
+    }
+
+    pub(crate) fn version(&self) -> Version {
+        self.version
     }
 
     /// The address of the client, if the request came over the network.
@@ -208,9 +214,9 @@ impl Context {
         value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
     }
 
-    pub(crate) fn end_stage(&mut self, stage: Stage) {
+    pub(crate) fn begin_stage(&mut self, stage: Stage) {
         if let Some(trace) = &mut self.trace {
-            trace.end(stage);
+            trace.begin(stage);
         }
     }
 
