@@ -2,6 +2,7 @@ use std::{any::TypeId, collections::HashSet, fmt, sync::Arc};
 
 use cookie::Key;
 use http::{Method, StatusCode};
+use serde_json::Value;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
@@ -621,6 +622,7 @@ impl Tsunagi {
         }
         Ok(App(Arc::new(Inner {
             router,
+            document: collector.finish(),
             hooks: Arc::new(Hooks::new(&self.hooks)),
             shared: Arc::new(Shared {
                 state: self.state,
@@ -788,6 +790,8 @@ struct Inner {
     /// Those of the outermost instance, for requests without a route.
     hooks: Arc<Hooks>,
     shared: Arc<Shared>,
+    /// Paths and schemas of the OpenAPI document.
+    document: Value,
 }
 
 /// Runs hooks until one answers.
@@ -845,6 +849,10 @@ impl Route {
 }
 
 impl App {
+    pub(crate) fn document(&self) -> &Value {
+        &self.0.document
+    }
+
     pub(crate) fn tasks(&self) -> &TaskTracker {
         &self.0.shared.tasks
     }

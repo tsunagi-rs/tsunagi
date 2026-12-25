@@ -172,7 +172,7 @@ pub(crate) fn read_json<T: Input>(on: &str, body: &[u8]) -> Result<T, Error> {
 /// The raw body.
 impl Extract for Bytes {
     fn describe(op: &mut Operation) {
-        op.needs_body();
+        op.raw_body();
     }
     fn extract(ctx: &mut Context) -> Result<Self, Error> {
         ctx.body().cloned().ok_or_else(|| Error::parse("the body was not read"))

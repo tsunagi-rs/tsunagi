@@ -36,6 +36,7 @@ mod server;
 mod socket;
 mod sse;
 mod trace;
+mod typescript;
 mod values;
 
 pub use app::{App, BuildError, Plugin, RouteOptions, Tsunagi};

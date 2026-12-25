@@ -67,6 +67,7 @@ pub struct Operation {
     /// The messages of a WebSocket.
     socket: Option<Value>,
     validates: bool,
+    has_raw_body: bool,
 }
 
 impl Operation {
@@ -82,6 +83,7 @@ impl Operation {
             responses: Map::new(),
             socket: None,
             validates: false,
+            has_raw_body: false,
         }
     }
 
@@ -93,6 +95,13 @@ impl Operation {
     /// Has the body read before the handler and most hooks run.
     pub fn needs_body(&mut self) {
         self.need(Need::Body);
+    }
+
+    /// Documents a body that is taken as it is, unless something else reads it
+    /// as a type.
+    pub(crate) fn raw_body(&mut self) {
+        self.needs_body();
+        self.has_raw_body = true;
     }
 
     /// Documents the successful response.
@@ -231,6 +240,13 @@ impl Operation {
         if !self.parameters.is_empty() {
             out["parameters"] = std::mem::take(&mut self.parameters).into();
         }
+        if self.has_raw_body && self.body.is_none() {
+            let schema = json!({ "type": "string", "format": "binary" });
+            self.body = Some(json!({
+                "required": true,
+                "content": { "application/octet-stream": { "schema": schema } },
+            }));
+        }
         if let Some(body) = self.body.take() {
             out["requestBody"] = body;
         }
@@ -363,6 +379,10 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
+    pub(crate) fn finish(self) -> Value {
+        json!({ "paths": self.paths, "components": { "schemas": self.schemas } })
+    }
+
     pub(crate) fn add(
         &mut self,
         method: Option<&Method>,
