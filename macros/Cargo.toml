@@ -1,0 +1,16 @@
+[package]
+name = "tsunagi-macros"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Procedural macros for tsunagi"
+repository = "https://github.com/JustKatze/tsunagi"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+regex-syntax = "0.8.12"
+syn = { version = "3.0.10", features = ["full"] }

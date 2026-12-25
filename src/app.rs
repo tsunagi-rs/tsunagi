@@ -1,0 +1,760 @@
+use std::{any::TypeId, collections::HashSet, fmt, sync::Arc};
+
+use http::{Method, StatusCode};
+
+use crate::{
+    Context, Error, ErrorCode, OpenApi, Operation, RequestBody, Response, ResponseBody,
+    context::TypeMap,
+    handler::{Erased, Handler, Outcome, kind},
+    openapi::{Collector, Need},
+    router::{Pattern, Router},
+    schema::Registry,
+};
+
+const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Request,
+    Transform,
+    Before,
+    After,
+    Map,
+    Error,
+    Done,
+}
+
+/// How far a hook reaches beyond the instance it was added to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Only this instance and what it uses.
+    Local,
+    /// Also the instance using this one.
+    Scoped,
+    /// Also every instance further up.
+    Global,
+}
+
+#[derive(Clone)]
+struct Hook {
+    phase: Phase,
+    scope: Scope,
+    /// Identifies hooks of named plugins, so that they run once per request.
+    origin: Option<(Arc<str>, usize)>,
+    run: Erased<Outcome>,
+}
+
+impl Hook {
+    fn new<K, M>(phase: Phase, handler: impl Handler<K, M, Value = Outcome>) -> Self {
+        Self { phase, scope: Scope::Local, origin: None, run: Erased::new(handler) }
+    }
+}
+
+/// Appends `new`, leaving out hooks of named plugins that are there already.
+fn extend_hooks(hooks: &mut Vec<Hook>, new: impl IntoIterator<Item = Hook>) {
+    for hook in new {
+        if hook.origin.is_none() || hooks.iter().all(|h| h.origin != hook.origin) {
+            hooks.push(hook);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Detail {
+    pub summary: Option<String>,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    pub deprecated: bool,
+    pub hidden: bool,
+}
+
+struct Definition {
+    method: Option<Method>,
+    path: String,
+    handler: Erased<Response>,
+    hooks: Vec<Hook>,
+    detail: Detail,
+}
+
+/// Hooks and documentation for a single route, see
+/// [`Tsunagi::get_with`].
+#[derive(Default)]
+pub struct RouteOptions {
+    hooks: Vec<Hook>,
+    detail: Detail,
+}
+
+/// Something that extends an app.
+///
+/// Implemented by [`Tsunagi`] itself, by functions from `Tsunagi` to `Tsunagi`,
+/// and by ready-made plugins like [`OpenApi`].
+pub trait Plugin {
+    /// Adds the plugin to `app`.
+    fn apply(self, app: Tsunagi) -> Tsunagi;
+}
+
+impl<F: FnOnce(Tsunagi) -> Tsunagi> Plugin for F {
+    fn apply(self, app: Tsunagi) -> Tsunagi {
+        self(app)
+    }
+}
+
+impl Plugin for Tsunagi {
+    fn apply(self, app: Tsunagi) -> Tsunagi {
+        app.merge("", self)
+    }
+}
+
+/// An app under construction.
+///
+/// Hooks apply to the routes added after them. An instance can be used in
+/// another one with [`plugin`](Self::plugin); its hooks then stay its own
+/// unless it is marked with [`as_scoped`](Self::as_scoped) or
+/// [`as_global`](Self::as_global).
+#[must_use]
+pub struct Tsunagi {
+    name: Option<Arc<str>>,
+    plugins: HashSet<Arc<str>>,
+    state: TypeMap,
+    hooks: Vec<Hook>,
+    routes: Vec<Definition>,
+    documents: Vec<OpenApi>,
+    body_limit: Option<usize>,
+}
+
+impl Default for Tsunagi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+macro_rules! methods {
+    ($($name:ident $with:ident $method:ident,)*) => {$(
+        #[doc = concat!("Adds a `", stringify!($method), "` route.")]
+        pub fn $name<M>(self, path: &str, handler: impl Handler<kind::Route, M, Value = Response>) -> Self {
+            self.route(Method::$method, path, handler)
+        }
+        #[doc = concat!("Adds a `", stringify!($method), "` route with its own hooks and documentation.")]
+        pub fn $with<M>(
+            self,
+            path: &str,
+            handler: impl Handler<kind::Route, M, Value = Response>,
+            options: impl FnOnce(RouteOptions) -> RouteOptions,
+        ) -> Self {
+            self.add(Some(Method::$method), path, handler, options)
+        }
+    )*};
+}
+
+/// Generates the hook methods, named differently on apps and routes.
+macro_rules! hooks {
+    ($($(#[$doc:meta])* $app:ident $route:ident $kind:ident $phase:ident,)*) => {
+        impl Tsunagi {$(
+            $(#[$doc])*
+            pub fn $app<M>(mut self, hook: impl Handler<kind::$kind, M, Value = Outcome>) -> Self {
+                self.push(Hook::new(Phase::$phase, hook));
+                self
+            }
+        )*}
+        impl RouteOptions {$(
+            #[doc = concat!("Like [`Tsunagi::", stringify!($app), "`], for this route only.")]
+            pub fn $route<M>(mut self, hook: impl Handler<kind::$kind, M, Value = Outcome>) -> Self {
+                self.hooks.push(Hook::new(Phase::$phase, hook));
+                self
+            }
+        )*}
+    };
+}
+
+hooks! {
+    /// Runs before the input is validated.
+    on_transform transform Effect Transform,
+    /// Computes a value for each request, before the input is validated.
+    /// Handlers and later hooks get it as [`Derived`](crate::Derived).
+    derive derive Derive Transform,
+    /// Runs after validation and before the handler. Returning a response
+    /// skips the handler.
+    on_before_handle before_handle Hook Before,
+    /// Computes a value after validation, or fails the request. Handlers and
+    /// later `before_handle` hooks get it as [`Derived`](crate::Derived).
+    resolve resolve Resolve Before,
+    /// Runs after the handler. Returning a response replaces the handler's.
+    on_after_handle after_handle Hook After,
+    /// Turns the [`Response`] into another one, for example to compress it.
+    /// Does not run for errors.
+    map_response map_response Map Map,
+    /// Runs when anything fails, with the [`Error`] as an argument. Hooks run
+    /// in order until one returns a response; without one, the error answers.
+    /// A hook whose arguments are not available is skipped.
+    on_error error Hook Error,
+    /// Runs in the background once the response is sent.
+    on_after_response after_response Effect Done,
+}
+
+impl RouteOptions {
+    /// A short title for the documentation.
+    pub fn summary(mut self, text: impl Into<String>) -> Self {
+        self.detail.summary = Some(text.into());
+        self
+    }
+
+    /// A longer text for the documentation, in Markdown.
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.detail.description = Some(text.into());
+        self
+    }
+
+    /// Groups the route in the documentation.
+    pub fn tag(mut self, tag: impl Into<String>) -> Self {
+        self.detail.tags.push(tag.into());
+        self
+    }
+
+    /// Marks the route as deprecated.
+    pub fn deprecated(mut self) -> Self {
+        self.detail.deprecated = true;
+        self
+    }
+
+    /// Leaves the route out of the documentation.
+    pub fn hide(mut self) -> Self {
+        self.detail.hidden = true;
+        self
+    }
+}
+
+impl Tsunagi {
+    /// An empty app.
+    pub fn new() -> Self {
+        Self {
+            name: None,
+            plugins: HashSet::new(),
+            state: TypeMap::default(),
+            hooks: Vec::new(),
+            routes: Vec::new(),
+            documents: Vec::new(),
+            body_limit: None,
+        }
+    }
+
+    /// An empty app to be used as a plugin in several places. Its hooks run
+    /// only once per request, and an instance adds its routes only once.
+    pub fn named(name: impl Into<Arc<str>>) -> Self {
+        Self { name: Some(name.into()), ..Self::new() }
+    }
+
+    methods! {
+        get get_with GET,
+        post post_with POST,
+        put put_with PUT,
+        patch patch_with PATCH,
+        delete delete_with DELETE,
+        head head_with HEAD,
+        options options_with OPTIONS,
+    }
+
+    /// Adds a route for any method, including unusual ones.
+    pub fn route<M>(
+        self,
+        method: Method,
+        path: &str,
+        handler: impl Handler<kind::Route, M, Value = Response>,
+    ) -> Self {
+        self.add(Some(method), path, handler, |options| options)
+    }
+
+    /// Adds a route that matches whatever method has no route of its own.
+    pub fn all<M>(
+        self,
+        path: &str,
+        handler: impl Handler<kind::Route, M, Value = Response>,
+    ) -> Self {
+        self.add(None, path, handler, |options| options)
+    }
+
+    fn add<M>(
+        mut self,
+        method: Option<Method>,
+        path: &str,
+        handler: impl Handler<kind::Route, M, Value = Response>,
+        options: impl FnOnce(RouteOptions) -> RouteOptions,
+    ) -> Self {
+        let options = options(RouteOptions::default());
+        let mut hooks = self.route_hooks();
+        hooks.extend(options.hooks);
+        self.routes.push(Definition {
+            method,
+            path: path.to_owned(),
+            handler: Erased::new(handler),
+            hooks,
+            detail: options.detail,
+        });
+        self
+    }
+
+    /// Request hooks run before routing and therefore belong to the app.
+    fn route_hooks(&self) -> Vec<Hook> {
+        self.hooks.iter().filter(|h| h.phase != Phase::Request).cloned().collect()
+    }
+
+    /// Runs for every request to the whole app, before a route is looked up.
+    /// Returning a response skips everything else.
+    pub fn on_request<M>(mut self, hook: impl Handler<kind::Hook, M, Value = Outcome>) -> Self {
+        self.push(Hook { scope: Scope::Global, ..Hook::new(Phase::Request, hook) });
+        self
+    }
+
+    fn push(&mut self, mut hook: Hook) {
+        if hook.origin.is_none()
+            && let Some(name) = &self.name
+        {
+            hook.origin = Some((name.clone(), self.hooks.len()));
+        }
+        extend_hooks(&mut self.hooks, [hook]);
+    }
+
+    /// Shares a value with all handlers and hooks, which get it as
+    /// [`State`](crate::State). There is one value per type.
+    pub fn state<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.state.insert(value);
+        self
+    }
+
+    /// Limits the size of request bodies, in bytes. The default is 2 MiB. Only
+    /// the outermost app's setting counts.
+    pub fn body_limit(mut self, bytes: usize) -> Self {
+        self.body_limit = Some(bytes);
+        self
+    }
+
+    /// Adds a plugin: another instance, a function, or a ready-made one.
+    pub fn plugin(self, plugin: impl Plugin) -> Self {
+        plugin.apply(self)
+    }
+
+    /// Adds routes below a common prefix. Hooks added inside stay inside.
+    pub fn group(self, prefix: &str, build: impl FnOnce(Self) -> Self) -> Self {
+        self.merge(prefix, build(Self::new()))
+    }
+
+    /// Adds routes with common hooks, which stay inside.
+    pub fn guard(self, build: impl FnOnce(Self) -> Self) -> Self {
+        self.group("", build)
+    }
+
+    /// Makes the hooks added so far also apply to the instance using this one.
+    pub fn as_scoped(self) -> Self {
+        self.lift(Scope::Scoped)
+    }
+
+    /// Makes the hooks added so far also apply to all instances that use this
+    /// one, directly or indirectly.
+    pub fn as_global(self) -> Self {
+        self.lift(Scope::Global)
+    }
+
+    fn lift(mut self, scope: Scope) -> Self {
+        for hook in &mut self.hooks {
+            if hook.scope != Scope::Global {
+                hook.scope = scope;
+            }
+        }
+        self
+    }
+
+    pub(crate) fn document(mut self, document: OpenApi) -> Self {
+        self.documents.push(document);
+        self
+    }
+
+    fn merge(mut self, prefix: &str, child: Self) -> Self {
+        let first_use = child.name.as_ref().is_none_or(|name| self.plugins.insert(name.clone()));
+        if first_use || !prefix.is_empty() {
+            let inherited = self.route_hooks();
+            for mut route in child.routes {
+                let mut hooks = inherited.clone();
+                extend_hooks(&mut hooks, route.hooks);
+                route.hooks = hooks;
+                route.path = format!("{prefix}/{}", route.path.trim_start_matches('/'));
+                self.routes.push(route);
+            }
+        }
+        for mut hook in child.hooks {
+            match hook.scope {
+                Scope::Local => continue,
+                Scope::Scoped => hook.scope = Scope::Local,
+                Scope::Global => {}
+            }
+            self.push(hook);
+        }
+        self.state.merge(child.state);
+        self.documents.extend(child.documents);
+        self
+    }
+
+    /// Finishes the app.
+    ///
+    /// # Panics
+    ///
+    /// If the app is inconsistent, see [`Tsunagi::try_build`].
+    #[track_caller]
+    pub fn build(self) -> App {
+        match self.try_build() {
+            Ok(app) => app,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// Finishes the app, or reports invalid or conflicting paths, arguments
+    /// whose state or derived value is never provided, and the like.
+    pub fn try_build(self) -> Result<App, BuildError> {
+        let mut problems = Vec::new();
+        let mut router = Router::new();
+        let mut collector = Collector::default();
+        let mut registry = Registry::default();
+
+        let mut op = Operation::new(Registry::default(), &Pattern::default());
+        for hook in self.hooks.iter().filter(|h| h.phase == Phase::Request) {
+            (hook.run.describe)(&mut op);
+            let checker = Checker { state: &self.state, provided: &HashSet::new() };
+            for need in op.needs.drain(..) {
+                if let Some(problem) = checker.check(need, Some(Phase::Request)) {
+                    problems.push(format!("an on_request hook {problem}"));
+                }
+            }
+        }
+
+        for route in &self.routes {
+            let method = route.method.as_ref().map_or("ALL", Method::as_str);
+            let label = format!("{method} {}", route.path);
+            let patterns = match Pattern::parse(&route.path) {
+                Ok(patterns) => patterns,
+                Err(err) => {
+                    problems.push(format!("{label}: {err}"));
+                    continue;
+                }
+            };
+            for pattern in patterns {
+                let mut op = Operation::new(std::mem::take(&mut registry), &pattern);
+                let reads_body = inspect(route, &self.state, &mut op);
+                problems.extend(op.problems.drain(..).map(|p| format!("{label} {p}")));
+                if !route.detail.hidden {
+                    collector.add(route.method.as_ref(), &pattern, &mut op, &route.detail);
+                }
+                registry = op.registry;
+                let compiled = Route {
+                    path: pattern.to_string().into(),
+                    handler: route.handler.clone(),
+                    hooks: Hooks::new(&route.hooks),
+                    reads_body,
+                };
+                let inserted = router.insert(route.method.clone(), &pattern, Arc::new(compiled));
+                if let Err(err) = inserted {
+                    problems.push(format!("{label}: {err}"));
+                }
+            }
+        }
+        if !problems.is_empty() {
+            problems.dedup();
+            return Err(BuildError(problems));
+        }
+
+        collector.schemas = registry.schemas.into_iter().collect();
+        for document in &self.documents {
+            document.publish(&collector);
+        }
+        Ok(App(Arc::new(Inner {
+            router,
+            state: Arc::new(self.state),
+            hooks: Arc::new(Hooks::new(&self.hooks)),
+            body_limit: self.body_limit.unwrap_or(DEFAULT_BODY_LIMIT),
+        })))
+    }
+}
+
+/// Describes a route and checks its needs. Returns whether it reads the body.
+fn inspect(route: &Definition, state: &TypeMap, op: &mut Operation) -> bool {
+    // The handler comes first because its documentation wins.
+    (route.handler.describe)(op);
+    let handler_needs = std::mem::take(&mut op.needs);
+    let mut reads_body = handler_needs.iter().any(|need| matches!(need, Need::Body));
+
+    let mut provided = HashSet::new();
+    let check = |needs: Vec<Need>, phase, provided: &HashSet<TypeId>, op: &mut Operation| {
+        let checker = Checker { state, provided };
+        for need in needs {
+            if let Some(problem) = checker.check(need, phase) {
+                op.problems.push(problem);
+            }
+        }
+    };
+    let mut visit = |phase: Phase, provided: &mut HashSet<TypeId>, op: &mut Operation| {
+        for hook in route.hooks.iter().filter(|h| h.phase == phase) {
+            (hook.run.describe)(op);
+            let needs = std::mem::take(&mut op.needs);
+            reads_body |= needs.iter().any(|need| matches!(need, Need::Body));
+            check(needs, Some(phase), provided, op);
+            provided.extend(op.provides.drain(..));
+        }
+    };
+    visit(Phase::Transform, &mut provided, op);
+    // A `before_handle` hook may answer before later ones resolve anything, so
+    // what runs after the handler can only rely on `derive`.
+    let mut certain = provided.clone();
+    visit(Phase::Before, &mut provided, op);
+    for phase in [Phase::After, Phase::Map] {
+        visit(phase, &mut certain, op);
+    }
+    for phase in [Phase::Error, Phase::Done] {
+        visit(phase, &mut HashSet::new(), op);
+    }
+    check(handler_needs, None, &provided, op);
+    reads_body
+}
+
+struct Checker<'a> {
+    state: &'a TypeMap,
+    provided: &'a HashSet<TypeId>,
+}
+
+impl Checker<'_> {
+    /// `phase: None` is the handler.
+    fn check(&self, need: Need, phase: Option<Phase>) -> Option<String> {
+        match need {
+            Need::State(id, name) if !self.state.contains(id) => {
+                Some(format!("needs `State<{name}>`, but the app has no such state"))
+            }
+            Need::Derived(id, name) if !self.provided.contains(&id) => Some(match phase {
+                Some(Phase::After | Phase::Map | Phase::Error | Phase::Done) => format!(
+                    "needs `Derived<{name}>` in a hook that may run without it; use `Option<Derived<_>>`"
+                ),
+                _ => format!("needs `Derived<{name}>`, but nothing derives it before"),
+            }),
+            Need::Body if phase == Some(Phase::Request) => {
+                Some("needs the body, which is not read yet".into())
+            }
+            Need::Response if phase != Some(Phase::Map) => {
+                Some("takes the `Response`, which only map_response hooks can".into())
+            }
+            Need::Error if phase != Some(Phase::Error) => {
+                Some("takes the `Error`, which only on_error hooks can".into())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Everything found wrong with an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildError(Vec<String>);
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid app:")?;
+        self.0.iter().try_for_each(|problem| write!(f, "\n- {problem}"))
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// Hooks sorted by phase.
+struct Hooks {
+    request: Vec<Erased<Outcome>>,
+    transform: Vec<Erased<Outcome>>,
+    before: Vec<Erased<Outcome>>,
+    after: Vec<Erased<Outcome>>,
+    map: Vec<Erased<Outcome>>,
+    error: Vec<Erased<Outcome>>,
+    done: Vec<Erased<Outcome>>,
+}
+
+impl Hooks {
+    fn new(hooks: &[Hook]) -> Self {
+        let pick =
+            |phase| hooks.iter().filter(|h| h.phase == phase).map(|h| h.run.clone()).collect();
+        Self {
+            request: pick(Phase::Request),
+            transform: pick(Phase::Transform),
+            before: pick(Phase::Before),
+            after: pick(Phase::After),
+            map: pick(Phase::Map),
+            error: pick(Phase::Error),
+            done: pick(Phase::Done),
+        }
+    }
+}
+
+struct Route {
+    path: Arc<str>,
+    handler: Erased<Response>,
+    hooks: Hooks,
+    reads_body: bool,
+}
+
+/// A finished app. Cheap to clone.
+#[derive(Clone)]
+pub struct App(Arc<Inner>);
+
+struct Inner {
+    router: Router<Route>,
+    state: Arc<TypeMap>,
+    /// Those of the outermost instance, for requests without a route.
+    hooks: Arc<Hooks>,
+    body_limit: usize,
+}
+
+/// Runs hooks until one answers.
+async fn first_response(
+    hooks: &[Erased<Outcome>],
+    ctx: &mut Context,
+) -> Result<Option<Response>, Error> {
+    for hook in hooks {
+        match hook.run(ctx).await? {
+            Outcome::Continue => {}
+            Outcome::Respond(response) => return Ok(Some(response)),
+            Outcome::Insert(id, value) => ctx.insert_dyn(id, value),
+        }
+    }
+    Ok(None)
+}
+
+impl Route {
+    async fn run(&self, ctx: &mut Context, body_limit: usize) -> Result<Response, Error> {
+        if self.reads_body {
+            ctx.read_body(body_limit).await?;
+        }
+        first_response(&self.hooks.transform, ctx).await?;
+        (self.handler.prepare)(ctx)?;
+        let mut response = match first_response(&self.hooks.before, ctx).await? {
+            Some(response) => response,
+            None => self.handler.run(ctx).await?,
+        };
+        for hook in &self.hooks.after {
+            if let Outcome::Respond(replacement) = hook.run(ctx).await? {
+                response = replacement;
+            }
+        }
+        for hook in &self.hooks.map {
+            ctx.response = Some(response);
+            match hook.run(ctx).await? {
+                Outcome::Respond(mapped) => response = mapped,
+                _ => unreachable!("map_response hooks always respond"),
+            }
+        }
+        Ok(response)
+    }
+}
+
+impl App {
+    /// Answers a request directly, without a server. Useful in tests.
+    ///
+    /// ```
+    /// # use tsunagi::{Request, Tsunagi};
+    /// # #[tokio::main(flavor = "current_thread")] async fn main() {
+    /// let app = Tsunagi::new().get("/", || "hi").build();
+    /// let response = app.handle(Request::get("/").body("").unwrap()).await;
+    /// assert_eq!(response.into_body().text().await.unwrap(), "hi");
+    /// # }
+    /// ```
+    pub fn handle<B: Into<RequestBody>>(
+        &self,
+        request: http::Request<B>,
+    ) -> impl Future<Output = Response> + Send + use<B> {
+        let (parts, body) = request.into_parts();
+        let ctx = Context::new(parts, body.into(), self.0.state.clone());
+        respond(self.0.clone(), ctx)
+    }
+}
+
+async fn respond(app: Arc<Inner>, mut ctx: Context) -> Response {
+    let mut route = None;
+    let result = match first_response(&app.hooks.request, &mut ctx).await {
+        Ok(Some(response)) => Ok(response),
+        Ok(None) => match app.router.find(ctx.method(), ctx.uri().path()) {
+            Ok(found) => {
+                ctx.params = found.params;
+                ctx.route = Some(found.value.path.clone());
+                route.insert(found.value).run(&mut ctx, app.body_limit).await
+            }
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    };
+    let hooks = route.as_ref().map_or(&*app.hooks, |route| &route.hooks);
+    let mut response = match result {
+        Ok(response) => response,
+        Err(err) => handle_error(err, &hooks.error, &mut ctx).await,
+    };
+
+    if let Err(err) = apply_changes(&mut ctx, &mut response) {
+        log(&err, &ctx);
+        response = err.render();
+    }
+    if ctx.method() == Method::HEAD {
+        response = strip_body(response);
+    }
+    if hooks.done.is_empty() {
+        return response;
+    }
+    let shared = app.hooks.clone();
+    let runtime = tokio::runtime::Handle::current();
+    response.map(|body| {
+        body.on_drop(move || {
+            runtime.spawn(async move {
+                let hooks = route.as_ref().map_or(&*shared, |route| &route.hooks);
+                for hook in &hooks.done {
+                    if let Err(err) = hook.run(&mut ctx).await {
+                        log(&err, &ctx);
+                    }
+                }
+            });
+        })
+    })
+}
+
+fn apply_changes(ctx: &mut Context, response: &mut Response) -> Result<(), Error> {
+    if let Some(set) = &ctx.set {
+        set.apply(response)?;
+    }
+    if let Some(cookies) = &ctx.cookies {
+        cookies.apply(response)?;
+    }
+    Ok(())
+}
+
+async fn handle_error(error: Error, hooks: &[Erased<Outcome>], ctx: &mut Context) -> Response {
+    log(&error, ctx);
+    for hook in hooks {
+        ctx.error = Some(error.clone());
+        match hook.run(ctx).await {
+            Ok(Outcome::Respond(mut response)) => {
+                // `Some("oops")` should not turn an error into a success.
+                if response.status() == StatusCode::OK {
+                    *response.status_mut() = error.status();
+                }
+                return response;
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!("an on_error hook failed: {err}"),
+        }
+    }
+    error.render()
+}
+
+fn log(error: &Error, ctx: &Context) {
+    if error.code() == ErrorCode::Internal {
+        tracing::error!(method = %ctx.method(), path = ctx.uri().path(), "{error}");
+    }
+}
+
+/// Answers a HEAD request like GET, but without the content.
+fn strip_body(response: Response) -> Response {
+    use http_body::Body;
+    let (mut parts, body) = response.into_parts();
+    if let Some(length) = body.size_hint().exact()
+        && length > 0
+    {
+        parts.headers.entry(http::header::CONTENT_LENGTH).or_insert(length.into());
+    }
+    Response::from_parts(parts, ResponseBody::empty())
+}
