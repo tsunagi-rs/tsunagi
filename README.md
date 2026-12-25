@@ -367,4 +367,8 @@ Some things differ on purpose:
 - WebSockets work over HTTP/1.1, which browsers use for them unless told otherwise. TLS is left to a
   reverse proxy.
 
+## License
+
+[MIT](LICENSE)
+
 tsunagi is an independent project and not affiliated with ElysiaJS.

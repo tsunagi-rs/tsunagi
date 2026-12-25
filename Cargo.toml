@@ -8,6 +8,11 @@ edition = "2024"
 rust-version = "1.88"
 description = "An ergonomic web framework for Rust, modelled after ElysiaJS"
 repository = "https://github.com/JustKatze/tsunagi"
+license = "MIT"
+readme = "README.md"
+keywords = ["web", "framework", "http", "openapi", "elysia"]
+categories = ["web-programming::http-server", "web-programming::websocket"]
+exclude = [".github"]
 
 [dependencies]
 bytes = "1.12.2"

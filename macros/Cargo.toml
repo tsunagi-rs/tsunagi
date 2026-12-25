@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Procedural macros for tsunagi"
 repository = "https://github.com/JustKatze/tsunagi"
+license = "MIT"
 
 [lib]
 proc-macro = true
