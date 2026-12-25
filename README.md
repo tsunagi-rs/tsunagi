@@ -10,7 +10,7 @@
 One type gives you parsing, validation, JSON, OpenAPI docs and a typed client.<br>
 Handlers stay plain functions.
 
-[Website and guide](https://justkatze.github.io/tsunagi/) ·
+[Website and guide](https://tsunagi-rs.github.io/) ·
 [Quick start](#quick-start) ·
 [Tour](#a-short-tour) ·
 [TypeScript client](#a-typed-client-for-your-frontend) ·
@@ -92,7 +92,7 @@ cargo add tokio --features full
 Or try an example, a small user API with login and a chat:
 
 ```sh
-git clone https://github.com/JustKatze/tsunagi && cd tsunagi
+git clone https://github.com/tsunagi-rs/tsunagi && cd tsunagi
 cargo run --example users
 cargo run --example chat
 ```

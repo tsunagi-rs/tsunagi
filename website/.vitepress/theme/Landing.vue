@@ -113,7 +113,7 @@ async function copy() {
       </div>
       <p class="legal">
         MIT licensed. Independent of ElysiaJS.
-        <a href="https://github.com/JustKatze/tsunagi">GitHub</a>
+        <a href="https://github.com/tsunagi-rs/tsunagi">GitHub</a>
         <a href="https://crates.io/crates/tsunagi-web">crates.io</a>
         <a href="https://docs.rs/tsunagi-web">docs.rs</a>
       </p>

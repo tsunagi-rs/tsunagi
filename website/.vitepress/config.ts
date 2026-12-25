@@ -1,7 +1,7 @@
 import { defineConfig } from 'vitepress'
 
-const base = '/tsunagi/'
-const url = `https://justkatze.github.io${base}`
+const base = '/'
+const url = `https://tsunagi-rs.github.io${base}`
 const description =
   'An ergonomic web framework for Rust. One type gives you parsing, validation, OpenAPI docs and a typed client.'
 
@@ -50,8 +50,8 @@ export default defineConfig({
       { text: 'Guide', link: '/guide/getting-started', activeMatch: '/guide/' },
       { text: 'API reference', link: 'https://docs.rs/tsunagi-web' },
     ],
-    socialLinks: [{ icon: 'github', link: 'https://github.com/JustKatze/tsunagi' }],
-    editLink: { pattern: 'https://github.com/JustKatze/tsunagi/edit/main/website/:path' },
+    socialLinks: [{ icon: 'github', link: 'https://github.com/tsunagi-rs/tsunagi' }],
+    editLink: { pattern: 'https://github.com/tsunagi-rs/tsunagi/edit/main/website/:path' },
     outline: [2, 3],
     sidebar: [
       {

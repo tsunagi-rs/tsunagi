@@ -1,5 +1,9 @@
 name: Pages
 
+# Builds the website and pushes it to tsunagi-rs/tsunagi-rs.github.io, which
+# GitHub serves at https://tsunagi-rs.github.io/. SITE_DEPLOY_KEY is the private
+# half of a deploy key with write access to that repository.
+
 on:
   push:
     branches: [main]
@@ -8,18 +12,14 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
 
 jobs:
   deploy:
+    if: github.repository == 'tsunagi-rs/tsunagi'
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     defaults:
       run:
         working-directory: website
@@ -30,8 +30,19 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: bun run build
-      - uses: actions/upload-pages-artifact@v4
-        with:
-          path: website/.vitepress/dist
-      - id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Push to tsunagi-rs.github.io
+        working-directory: website/.vitepress/dist
+        env:
+          SITE_DEPLOY_KEY: ${{ secrets.SITE_DEPLOY_KEY }}
+        run: |
+          install -m 600 /dev/null "$RUNNER_TEMP/key"
+          printf '%s\n' "$SITE_DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          curl -sSf https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com \(.)"' > "$RUNNER_TEMP/hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/hosts"
+          touch .nojekyll
+          git init -q -b main
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -qm "Deploy $GITHUB_REPOSITORY@$GITHUB_SHA"
+          git push -f git@github.com:tsunagi-rs/tsunagi-rs.github.io.git main

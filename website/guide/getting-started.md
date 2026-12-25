@@ -67,4 +67,4 @@ If something does not fit together, the app does not start. A handler asking for
 - [Lifecycle](./lifecycle) for hooks such as authentication
 - [Coming from Elysia](./from-elysia) if you know the original
 
-Complete programs are in the [examples folder](https://github.com/JustKatze/tsunagi/tree/main/examples): a user API with login, and a chat.
+Complete programs are in the [examples folder](https://github.com/tsunagi-rs/tsunagi/tree/main/examples): a user API with login, and a chat.

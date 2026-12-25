@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Procedural macros for tsunagi-web"
-repository = "https://github.com/JustKatze/tsunagi"
+repository = "https://github.com/tsunagi-rs/tsunagi"
 license = "MIT"
 
 [lib]
