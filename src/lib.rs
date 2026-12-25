@@ -1,4 +1,21 @@
-#![doc = include_str!("../README.md")]
+//! An ergonomic web framework, modelled after [ElysiaJS](https://elysiajs.com).
+//!
+//! Start with [`Tsunagi`], which collects routes, hooks and plugins. Handlers
+//! are functions whose arguments implement [`Extract`] and whose result
+//! implements [`IntoResponse`]. Input and output types are marked with
+//! [`#[model]`](macro@model).
+//!
+//! ```no_run
+//! use tsunagi::{Params, Tsunagi};
+//!
+//! # #[tokio::main] async fn main() -> std::io::Result<()> {
+//! Tsunagi::new()
+//!     .get("/", || "Hello tsunagi")
+//!     .get("/double/:n", |n: Params<u32>| *n * 2)
+//!     .listen("127.0.0.1:3000")
+//!     .await
+//! # }
+//! ```
 #![warn(missing_docs)]
 
 extern crate self as tsunagi;
@@ -45,3 +62,8 @@ pub mod __private {
     pub use serde;
     pub use serde_json::{Value, json};
 }
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

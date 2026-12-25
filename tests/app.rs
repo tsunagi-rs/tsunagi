@@ -148,7 +148,7 @@ async fn body_validation() {
 
     let (code, body) = send(&app, "POST", "/", r#"{"userName":"alice"}"#).await;
     assert_eq!(code, 422);
-    assert!(body.contains(r#"{"message":"is required","path":"/age"}"#), "{body}");
+    assert!(body.contains(r#"{"path":"/age","message":"is required"}"#), "{body}");
     let (_, body) = send(&app, "POST", "/", r#"{"userName":"alice","age":"x"}"#).await;
     assert!(body.contains(r#""property":"/age""#), "{body}");
 
